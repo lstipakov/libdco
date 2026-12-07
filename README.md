@@ -121,6 +121,10 @@ The kernel backend needs `CAP_NET_ADMIN`.
 libdco is tested end to end through uvpn's integration suite, which runs every
 test on both backends.
 
+`meson test -C build` runs libdco's own unit tests. They cover the owned
+transport sockets (`tests/test_sockets.c`) on the userspace backend without a
+tun device, so they need no privileges.
+
 ## License
 
 libdco is developed and owned by Clavenza Srl and licensed under the

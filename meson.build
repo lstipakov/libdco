@@ -49,6 +49,15 @@ pkg.generate(libdco,
   description : 'Userspace driver for the Linux ovpn kernel module',
   version     : meson.project_version())
 
+# Unit tests: `meson test -C build`.  They run the userspace backend without a
+# tun device, so they need no privileges.
+test_sockets = executable('test-sockets',
+  sources             : ['tests/test_sockets.c'],
+  include_directories : inc,
+  link_with           : libdco,
+  build_by_default    : false)
+test('sockets', test_sockets, timeout : 60)
+
 # Optional: a minimal example / smoke-test binary (not installed)
 if get_option('examples')
   executable('dco-version',
