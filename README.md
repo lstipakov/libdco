@@ -41,7 +41,7 @@ meson install -C build      # libdco.so, libdco.h, libdco.pc
 To use wolfSSL instead of OpenSSL: `meson setup build -Dcrypto=wolfssl`.
 
 Platforms without libnl or the kernel module (Android) can build udco alone:
-compile `src/udco.c` and `src/dco_userspace_only.c` with
+compile `src/udco.c`, `src/socket.c` and `src/dco_userspace_only.c` with
 `-DLIBDCO_USERSPACE_ONLY`.
 
 ## Choosing a backend
@@ -50,8 +50,20 @@ The kernel backend is the default. Setting `LIBDCO_BACKEND=userspace` in the
 environment makes `ldco_new()` start udco instead; `ldco_is_userspace()`
 reports which one is active.
 
-With udco the data packets surface in userspace, so the application, which
-owns the sockets, hands every received data packet to libdco: either one at a
+## Transport sockets
+
+libdco can own the UDP transport sockets: `ldco_udp_open()` opens one, and
+`ldco_get_fd()` then covers it too. `ldco_process_events()` drains every
+readable socket, handles the data packets itself on either backend, and hands
+only control packets to the `control_rx` callback. The application sends its
+control packets with `ldco_socket_send()` and registers peers with
+`ldco_new_peer_sock()`. This keeps the transport behind libdco's API, so a
+backend whose data plane owns the sockets itself can be added without changing
+the application.
+
+An application that keeps its own sockets (TCP peers, for now) registers them
+with `ldco_new_peer()` instead. With udco the data packets then surface on its
+sockets, and it hands every received data packet to libdco: either one at a
 time with `ldco_rx()`, or by letting `ldco_rx_socket()` drain a readable
 socket in batches and return only the control packets.
 
@@ -68,12 +80,26 @@ static void on_peer_del(uint32_t peer_id, ldco_del_peer_reason_t reason,
 	/* the peer timed out or its transport failed: tear the session down */
 }
 
-struct ldco_callbacks cbs = { .peer_del = on_peer_del };
+static void on_control_rx(ldco_socket_t *sock, const uint8_t *pkt, size_t len,
+			  const struct sockaddr *src, socklen_t srclen,
+			  void *user_data)
+{
+	/* a control-channel packet: feed it to the TLS state machine */
+}
+
+struct ldco_callbacks cbs = {
+	.peer_del = on_peer_del,
+	.control_rx = on_control_rx,
+};
 ldco_context_t *dco = ldco_new("tun0", LDCO_MODE_P2P, &cbs, NULL);
+ldco_socket_t *sock = ldco_udp_open(dco, 1194, 0);
+
+/* control packets out */
+ldco_socket_send(dco, sock, pkt, len, (struct sockaddr *)&remote, remote_len);
 
 /* once the control channel has authenticated the peer and derived keys */
-ldco_new_peer(dco, peer_id, peer_id, peer_id, udp_fd, NULL,
-	      (struct sockaddr *)&remote, &peer_vpn_ip4, NULL);
+ldco_new_peer_sock(dco, peer_id, peer_id, peer_id, sock, NULL,
+		   (struct sockaddr *)&remote, &peer_vpn_ip4, NULL);
 ldco_new_key(dco, peer_id, key_id, LDCO_KEY_SLOT_PRIMARY,
 	     LDCO_CIPHER_AES_GCM, enc_key, 32, enc_nonce_tail,
 	     dec_key, 32, dec_nonce_tail);

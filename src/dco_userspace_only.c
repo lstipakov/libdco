@@ -35,6 +35,7 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	dco = calloc(1, sizeof(*dco));
 	if (!dco)
 		return NULL;
+	dco->ev_fd = -1;
 	strncpy(dco->ifname, ifname, IFNAMSIZ - 1);
 	dco->mode = mode;
 	dco->user_data = user_data;
@@ -46,6 +47,13 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 		errno = -ret;
 		return NULL;
 	}
+	ret = ldco_events_init(dco, udco_get_fd(dco));
+	if (ret < 0) {
+		udco_free(dco);
+		free(dco);
+		errno = -ret;
+		return NULL;
+	}
 	return dco;
 }
 
@@ -53,18 +61,19 @@ void ldco_free(ldco_context_t *dco)
 {
 	if (!dco)
 		return;
+	ldco_events_free(dco); /* owned sockets, before the backend goes */
 	udco_free(dco);
 	free(dco);
 }
 
 int ldco_get_fd(ldco_context_t *dco)
 {
-	return udco_get_fd(dco);
+	return dco ? dco->ev_fd : -1;
 }
 
 int ldco_process_events(ldco_context_t *dco)
 {
-	return udco_process_events(dco);
+	return ldco_events_run(dco, udco_process_events);
 }
 
 int ldco_rx(ldco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
@@ -118,6 +127,7 @@ int ldco_set_peer(ldco_context_t *dco, uint32_t peer_id, int keepalive_interval,
 
 int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id)
 {
+	ldco_sock_peer_gone(dco, peer_id);
 	return udco_del_peer(dco, peer_id);
 }
 

@@ -69,12 +69,24 @@ struct ldco_peer_stats {
 };
 
 /**
+ * A transport socket owned by the library (see ldco_udp_open()).  Opaque;
+ * valid until ldco_socket_close() or ldco_free().  A handle points into a
+ * fixed table, so one kept past ldco_socket_close() refers to whatever
+ * socket a later ldco_udp_open() puts in its place: drop it on close.
+ */
+typedef struct ldco_socket ldco_socket_t;
+
+/** Owned sockets a context holds at once: ldco_udp_open() fails past it */
+#define LDCO_MAX_SOCKETS 32
+
+/**
  * Asynchronous event callbacks.
  *
  * All callbacks are invoked from within ldco_process_events().  The
  * @user_data pointer is the one passed to ldco_new().
  *
- * Implementations must not call ldco_process_events() re-entrantly.
+ * ldco_process_events() called from within a callback does nothing and
+ * returns -EBUSY.
  * Calling ldco_del_peer() from within peer_del() is permitted.
  * Calling ldco_get_peer_stats() from within any callback is silently
  * ignored (the lock guard returns 0 without sending the request).
@@ -124,6 +136,24 @@ struct ldco_callbacks {
 	 */
 	int (*data_tx)(uint32_t peer_id, const void *buf, size_t len,
 		       void *user_data);
+
+	/**
+	 * A control-channel packet arrived on an owned socket (see
+	 * ldco_udp_open()).  Data packets never reach this callback: the
+	 * backend handles them.  @pkt is valid only for the duration of the
+	 * call.  The callback may call ldco_socket_close(), on @sock too.
+	 */
+	void (*control_rx)(ldco_socket_t *sock, const uint8_t *pkt, size_t len,
+			   const struct sockaddr *src, socklen_t srclen,
+			   void *user_data);
+
+	/**
+	 * Linux only: an owned socket was created, with OS descriptor @fd.
+	 * For embedders that must act on every transport socket before it
+	 * carries traffic, e.g. Android's VpnService.protect().  The library
+	 * keeps ownership of @fd.
+	 */
+	void (*socket_created)(int fd, void *user_data);
 };
 
 /** Opaque library handle */
@@ -139,9 +169,10 @@ typedef struct ldco_context ldco_context_t;
  * encrypt/decrypt, replay protection, keepalive, inner-IP routing) runs in
  * this process, wire-compatible with kernel DCO and stock OpenVPN.  Meant
  * for platforms without the ovpn kernel module (e.g. Android).  The API is
- * identical, with one extra obligation: the consumer owns its UDP sockets
- * and must feed every received P_DATA datagram to ldco_rx() — unlike the
- * kernel, udco cannot intercept data packets below the socket.
+ * identical.  On sockets the library owns (ldco_udp_open()) udco receives
+ * data packets itself.  A consumer that keeps its own sockets has one extra
+ * obligation: it must feed every received P_DATA datagram to ldco_rx() —
+ * unlike the kernel, udco cannot intercept data packets below the socket.
  *
  * For a TCP peer (the socket is a connected SOCK_STREAM) the consumer
  * additionally owns the byte-stream framing: it deframes the 2-byte
@@ -228,25 +259,103 @@ void ldco_free(ldco_context_t *dco);
 /* ------------------------------------------------------------------ */
 
 /**
- * ldco_get_fd - return the file descriptor to poll for kernel events
+ * ldco_get_fd - return the file descriptor to poll for library events
  *
  * Add the returned fd to an event loop (epoll, poll, select, …) and
- * call ldco_process_events() when it becomes readable.
+ * call ldco_process_events() when it becomes readable.  It covers the
+ * backend's own events and every socket opened with ldco_udp_open(), so
+ * those sockets need no polling of their own.
  *
  * @return  fd ≥ 0, or -1 on error
  */
 int ldco_get_fd(ldco_context_t *dco);
 
 /**
- * ldco_process_events - read and dispatch pending kernel notifications
+ * ldco_process_events - read and dispatch pending events
  *
- * Processes all messages currently available on the netlink socket and
- * fires the appropriate ldco_callbacks.  Non-blocking: returns as soon
- * as no more messages are available.
+ * Processes the backend's pending notifications and drains every readable
+ * owned socket, firing the appropriate ldco_callbacks (control packets go
+ * to control_rx).  Non-blocking: returns once nothing more is ready.
  *
- * @return  0 on success, negative errno on fatal error
+ * @return  0 on success; negative errno on a fatal error, or on a receive
+ *          error on an owned socket (the other sockets are still drained);
+ *          -EBUSY when called from within a callback
  */
 int ldco_process_events(ldco_context_t *dco);
+
+/* ------------------------------------------------------------------ */
+/* Owned transport sockets                                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The library can own the consumer's UDP transport sockets.  It then polls
+ * them (through ldco_get_fd()), drains them in ldco_process_events(),
+ * handles data packets itself and hands control packets to the control_rx
+ * callback.  The consumer sends its control packets with
+ * ldco_socket_send() and registers peers with ldco_new_peer_sock().
+ *
+ * This keeps the transport behind the library's API, so a backend whose
+ * data plane owns the sockets itself can be used without changing the
+ * consumer.  TCP peers still use consumer-owned sockets (ldco_new_peer(),
+ * ldco_rx()).
+ */
+
+/**
+ * ldco_udp_open - open a UDP transport socket owned by the library
+ *
+ * Opens a dual-stack IPv6 socket (IPv4 where IPv6 is unavailable) bound to
+ * @port on all addresses; 0 picks an ephemeral port, which
+ * ldco_socket_local() reports.  The socket_created callback fires before
+ * this returns.
+ *
+ * @bufsize  send and receive buffer size in bytes; 0 leaves the defaults
+ *
+ * @return  the socket, or NULL with errno set: EMFILE when the context
+ *          already holds LDCO_MAX_SOCKETS sockets
+ */
+ldco_socket_t *ldco_udp_open(ldco_context_t *dco, uint16_t port, int bufsize);
+
+/**
+ * ldco_socket_close - close an owned socket
+ *
+ * Refused while a peer created on it with ldco_new_peer_sock() remains:
+ * delete those peers first (ldco_del_peer()), or wait for their peer_del.
+ * Safe from within any callback, including control_rx for this socket.
+ * ldco_free() closes the sockets that are still open, peers or not.
+ *
+ * @return  0; -EBUSY while the socket has peers; -EBADF if it is not open;
+ *          -EINVAL if it belongs to another context
+ */
+int ldco_socket_close(ldco_context_t *dco, ldco_socket_t *sock);
+
+/**
+ * ldco_socket_family - the socket's address family
+ *
+ * @return  AF_INET6 for a dual-stack socket (IPv4 peers appear as
+ *          IPv4-mapped addresses), AF_INET for an IPv4-only one
+ */
+int ldco_socket_family(const ldco_socket_t *sock);
+
+/**
+ * ldco_socket_local - the address and port the socket is bound to
+ *
+ * As getsockname(): @addrlen holds the size of @addr on entry and the
+ * address's length on return.
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int ldco_socket_local(const ldco_socket_t *sock, struct sockaddr *addr,
+		      socklen_t *addrlen);
+
+/**
+ * ldco_socket_send - send one control-channel packet from an owned socket
+ *
+ * @return  0 on success, negative errno on failure (-EINVAL for a socket
+ *          of another context)
+ */
+int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *sock,
+		     const uint8_t *pkt, size_t len, const struct sockaddr *dst,
+		     socklen_t dstlen);
 
 /**
  * ldco_rx - hand an inbound data-channel datagram to the backend
@@ -340,6 +449,24 @@ int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		 uint32_t rx_id, int socket_fd, const struct sockaddr *local,
 		 const struct sockaddr *remote, const struct in_addr *vpn_ipv4,
 		 const struct in6_addr *vpn_ipv6);
+
+/**
+ * ldco_new_peer_sock - register a new peer on an owned UDP socket
+ *
+ * As ldco_new_peer(), for a peer reached through @sock (see
+ * ldco_udp_open()).  Peers that share an @rx_id must use different
+ * sockets.  @remote is required.  While the peer exists, @sock cannot be
+ * closed (see ldco_socket_close()).
+ *
+ * @return  0 on success, negative errno on failure (-EINVAL for a socket
+ *          of another context)
+ */
+int ldco_new_peer_sock(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
+		       uint32_t rx_id, ldco_socket_t *sock,
+		       const struct sockaddr *local,
+		       const struct sockaddr *remote,
+		       const struct in_addr *vpn_ipv4,
+		       const struct in6_addr *vpn_ipv6);
 
 /**
  * ldco_set_peer - configure keepalive parameters for a peer

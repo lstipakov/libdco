@@ -705,6 +705,7 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 
 		if (!dco)
 			return NULL;
+		dco->ev_fd = -1;
 		strncpy(dco->ifname, ifname, IFNAMSIZ - 1);
 		dco->mode = mode;
 		dco->user_data = user_data;
@@ -712,6 +713,13 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 			dco->cbs = *cbs;
 		ret = udco_init(dco);
 		if (ret < 0) {
+			free(dco);
+			errno = -ret;
+			return NULL;
+		}
+		ret = ldco_events_init(dco, udco_get_fd(dco));
+		if (ret < 0) {
+			udco_free(dco);
 			free(dco);
 			errno = -ret;
 			return NULL;
@@ -732,6 +740,7 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 		return NULL;
 	}
 
+	dco->ev_fd = -1;
 	strncpy(dco->ifname, ifname, IFNAMSIZ - 1);
 	dco->mode = mode;
 	dco->ifindex = if_nametoindex(ifname);
@@ -813,6 +822,13 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	 */
 	nl_socket_set_buffer_size(dco->nl_sock, 1024 * 1024, 1024 * 1024);
 
+	ret = ldco_events_init(dco, nl_socket_get_fd(dco->nl_sock));
+	if (ret < 0) {
+		fprintf(stderr, "libdco: cannot create event set: %s\n",
+			strerror(-ret));
+		goto err_iface;
+	}
+
 	return dco;
 
 err_iface:
@@ -825,6 +841,7 @@ void ldco_free(ldco_context_t *dco)
 {
 	if (!dco)
 		return;
+	ldco_events_free(dco); /* owned sockets, before the backend goes */
 	if (dco->udco) {
 		udco_free(dco);
 		free(dco);
@@ -840,11 +857,7 @@ void ldco_free(ldco_context_t *dco)
 
 int ldco_get_fd(ldco_context_t *dco)
 {
-	if (dco && dco->udco)
-		return udco_get_fd(dco);
-	if (!dco || !dco->nl_sock)
-		return -1;
-	return nl_socket_get_fd(dco->nl_sock);
+	return dco ? dco->ev_fd : -1;
 }
 
 /*
@@ -856,6 +869,7 @@ static void dispatch_one(struct ldco_context *dco,
 {
 	switch (ev->type) {
 	case OVPN_CMD_PEER_DEL_NTF:
+		ldco_sock_peer_gone(dco, ev->peer_id);
 		if (dco->cbs.peer_del)
 			dco->cbs.peer_del(ev->peer_id,
 					  (ldco_del_peer_reason_t)ev->del_reason,
@@ -908,15 +922,21 @@ static void ldco_drain_pending(struct ldco_context *dco)
 	dco->draining = false;
 }
 
-int ldco_process_events(ldco_context_t *dco)
+/* The backend's own events: netlink notifications, or udco's tun + timer */
+static int backend_process(struct ldco_context *dco)
 {
 	if (dco->udco)
 		return udco_process_events(dco);
 
-	int ret = ldco_nl_recvmsgs(dco, __func__);
+	int ret = ldco_nl_recvmsgs(dco, "ldco_process_events");
 
 	ldco_drain_pending(dco);
 	return ret;
+}
+
+int ldco_process_events(ldco_context_t *dco)
+{
+	return ldco_events_run(dco, backend_process);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1052,6 +1072,8 @@ err:
 
 int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id)
 {
+	/* even if the backend lost it already: the socket is free either way */
+	ldco_sock_peer_gone(dco, peer_id);
 	if (dco->udco)
 		return udco_del_peer(dco, peer_id);
 

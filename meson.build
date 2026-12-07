@@ -32,7 +32,7 @@ deps = [libnl, libnl_genl] + crypto_deps
 inc = include_directories('include', 'src')
 
 libdco = library('dco',
-  sources             : ['src/dco.c', 'src/udco.c'],
+  sources             : ['src/dco.c', 'src/udco.c', 'src/socket.c'],
   include_directories : inc,
   c_args              : crypto_c_args,
   dependencies        : deps,

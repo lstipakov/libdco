@@ -75,6 +75,26 @@ struct ldco_pending_event {
  */
 #define LDCO_PENDING_MAX 64
 
+/*
+ * A transport socket owned by the library (see ldco_udp_open in socket.c).
+ * Handles are pointers into ldco_context.socks[], so they stay valid for the
+ * context's lifetime; a closed slot is reused by a later open.
+ */
+struct ldco_socket {
+	struct ldco_context *dco;
+	int fd;
+	int family; /* AF_INET6 (dual-stack) or AF_INET */
+	unsigned int peers; /* peers on it: ldco_socket_close() refuses */
+	bool used;
+	bool closing; /* closed during an event pass: freed when it ends */
+};
+
+/* Which owned socket a peer was created on (ldco_new_peer_sock) */
+struct ldco_peer_sock {
+	uint32_t peer_id;
+	struct ldco_socket *sock;
+};
+
 struct ldco_context {
 #ifndef LIBDCO_USERSPACE_ONLY
 	struct nl_sock *nl_sock;
@@ -107,11 +127,29 @@ struct ldco_context {
 	 * instead of the kernel/netlink implementation.
 	 */
 	struct udco *udco;
+
+	/* Event loop (socket.c): ev_fd is the epoll set ldco_get_fd()
+	 * returns.  It holds the backend's own fd (the netlink socket, or
+	 * udco's epoll set) and every owned transport socket.
+	 */
+	int ev_fd;
+	bool in_events; /* inside ldco_events_run(): defer socket frees */
+	struct ldco_socket socks[LDCO_MAX_SOCKETS];
+	struct ldco_peer_sock *peer_socks; /* unordered */
+	unsigned int n_peer_socks, cap_peer_socks;
 };
 
 /* ------------------------------------------------------------------ */
 /* Shared internal helpers (implemented in dco.c)                       */
 /* ------------------------------------------------------------------ */
+
+/* socket.c: owned transport sockets and the event loop that drains them */
+int ldco_events_init(struct ldco_context *dco, int backend_fd);
+void ldco_events_free(struct ldco_context *dco);
+/* A peer is gone, by ldco_del_peer() or the backend: its socket is free */
+void ldco_sock_peer_gone(struct ldco_context *dco, uint32_t peer_id);
+int ldco_events_run(struct ldco_context *dco,
+		    int (*backend_process)(struct ldco_context *dco));
 
 #ifndef LIBDCO_USERSPACE_ONLY
 struct nl_msg *ldco_nlmsg_create(struct ldco_context *dco, uint8_t cmd);

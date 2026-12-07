@@ -924,6 +924,7 @@ static void udco_timer_tick(struct ldco_context *dco)
 			key_clear(&p->keys[1]);
 			memset(p, 0, sizeof(*p));
 			purge_routes(u, peer_id);
+			ldco_sock_peer_gone(dco, peer_id);
 			if (dco->cbs.peer_del)
 				dco->cbs.peer_del(peer_id,
 						  LDCO_DEL_PEER_REASON_EXPIRED,
