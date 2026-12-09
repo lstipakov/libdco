@@ -126,7 +126,9 @@ struct ldco_callbacks {
 			   void *user_data);
 
 	/**
-	 * Userspace backend, TCP peers only: hand one fully-built data
+	 * Userspace backend, TCP peers on consumer-owned sockets only (a
+	 * peer on an owned connection uses its send queue): hand one
+	 * fully-built data
 	 * packet back to the consumer to transmit.  Called from within
 	 * ldco_process_events() in place of the UDP sendto().  Over TCP the
 	 * control and data packets share one byte stream owned by the
@@ -321,8 +323,7 @@ int ldco_process_events(ldco_context_t *dco);
  * drains them in ldco_process_events(), handles data packets itself and
  * hands control packets to the control_rx callback.  The consumer sends its
  * control packets with ldco_socket_send() and registers each peer on its
- * socket with ldco_new_peer_sock().  TCP peers still use consumer-owned
- * sockets (ldco_new_peer(), ldco_rx()).
+ * socket with ldco_new_peer_sock().
  *
  * This keeps the transport behind the library's API, so a backend whose
  * data plane owns the sockets itself can be used without changing the
@@ -506,7 +507,9 @@ int ldco_rx_socket(ldco_context_t *dco, int socket_fd,
  *             MP interface.  Range 0..16777215 (24-bit).
  * @socket_fd  the UDP or TCP socket file descriptor for this peer.  The
  *             transport is inferred from its type (SOCK_STREAM = TCP); a
- *             connected TCP socket needs no remote address.
+ *             connected TCP socket needs no remote address.  On the
+ *             userspace backend a TCP peer needs an owned connection
+ *             (ldco_new_peer_sock()).
  * @local      local endpoint address (may be NULL for TCP)
  * @remote     remote endpoint address (NULL for TCP; the kernel rejects a
  *             remote address on a TCP socket, and udco does not need one)
@@ -521,15 +524,18 @@ int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		 const struct in6_addr *vpn_ipv6);
 
 /**
- * ldco_new_peer_sock - register a new peer on an owned UDP socket
+ * ldco_new_peer_sock - register a new peer on an owned socket
  *
- * As ldco_new_peer(), for a peer reached through @sock (see
- * ldco_udp_open()).  Peers that share an @rx_id must use different
- * sockets.  @remote is required.  While the peer exists, @sock cannot be
- * closed (see ldco_socket_close()).
+ * As ldco_new_peer(), for a peer reached through @sock: a UDP socket
+ * (@remote required) or a TCP connection (@remote NULL; one peer per
+ * connection).  Peers that share an @rx_id must use different sockets.
+ * While the peer exists, @sock cannot be closed (see
+ * ldco_socket_close()).
  *
  * @return  0 on success, negative errno on failure (-EINVAL for a socket
- *          of another context)
+ *          of another context, a listener, or a missing or extra @remote;
+ *          on a TCP connection, -ENOTCONN when it is not up or is gone,
+ *          -EBUSY when it already carries a peer)
  */
 int ldco_new_peer_sock(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		       uint32_t rx_id, ldco_socket_t *sock,

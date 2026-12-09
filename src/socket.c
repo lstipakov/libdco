@@ -58,6 +58,8 @@
 #define TCP_RXBUF_SIZE (2 * (2 + TCP_MAX_PKT))
 /* Bytes one connection may read in a pass, so it cannot hold the loop */
 #define TCP_RX_BUDGET (256 * 1024)
+/* Past this much unsent, data packets are dropped */
+#define TCP_TXBUF_DATA_MAX (256u << 10)
 /* A peer that leaves this much unsent is declared dead */
 #define TCP_TXBUF_MAX (1u << 20)
 
@@ -307,6 +309,9 @@ int ldco_tcp_queue(struct ldco_socket *s, const uint8_t *pkt, size_t len)
 	size_t unsent = s->txlen - s->txoff;
 	size_t need = unsent + 2 + len;
 
+	/* congested: lose data packets, not the connection */
+	if (need > TCP_TXBUF_DATA_MAX && is_data(pkt))
+		return -ENOBUFS;
 	if (need > TCP_TXBUF_MAX) {
 		tcp_kill(s, -ENOBUFS);
 		return -ENOBUFS;
@@ -853,6 +858,15 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *s, const uint8_t *pkt,
 	}
 }
 
+int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
+		  uint32_t rx_id, int socket_fd, const struct sockaddr *local,
+		  const struct sockaddr *remote, const struct in_addr *vpn_ipv4,
+		  const struct in6_addr *vpn_ipv6)
+{
+	return ldco_backend_new_peer(dco, peer_id, tx_id, rx_id, socket_fd,
+				     NULL, local, remote, vpn_ipv4, vpn_ipv6);
+}
+
 int ldco_new_peer_sock(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		       uint32_t rx_id, ldco_socket_t *s,
 		       const struct sockaddr *local,
@@ -864,10 +878,25 @@ int ldco_new_peer_sock(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 
 	if (ret < 0)
 		return ret;
-	if (s->kind != LDCO_SOCK_UDP)
+	switch (s->kind) {
+	case LDCO_SOCK_UDP:
+		if (!remote)
+			return -EINVAL;
+		break;
+	case LDCO_SOCK_TCP:
+		if (remote)
+			return -EINVAL;
+		if (s->dead || s->connecting)
+			return -ENOTCONN;
+		if (s->peers)
+			return -EBUSY; /* one peer per connection */
+		break;
+	default:
 		return -EINVAL;
-	ret = ldco_new_peer(dco, peer_id, tx_id, rx_id, s->fd, local, remote,
-			    vpn_ipv4, vpn_ipv6);
+	}
+
+	ret = ldco_backend_new_peer(dco, peer_id, tx_id, rx_id, s->fd, s,
+				    local, remote, vpn_ipv4, vpn_ipv6);
 	if (ret < 0)
 		return ret;
 	ret = peer_sock_add(dco, peer_id, s);

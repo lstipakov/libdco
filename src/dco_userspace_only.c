@@ -107,14 +107,17 @@ int ldco_peer_set_snat(ldco_context_t *dco, uint32_t peer_id, int family,
 	return udco_peer_set_snat(dco, peer_id, family, local, peer);
 }
 
-int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
-		 uint32_t rx_id, int socket_fd, const struct sockaddr *local,
-		 const struct sockaddr *remote, const struct in_addr *vpn_ipv4,
-		 const struct in6_addr *vpn_ipv6)
+int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
+			  uint32_t tx_id, uint32_t rx_id, int socket_fd,
+			  struct ldco_socket *s,
+			  const struct sockaddr *local,
+			  const struct sockaddr *remote,
+			  const struct in_addr *vpn_ipv4,
+			  const struct in6_addr *vpn_ipv6)
 {
 	(void)local;
-	return udco_new_peer(dco, peer_id, tx_id, rx_id, socket_fd, remote,
-			     vpn_ipv4, vpn_ipv6);
+	return udco_new_peer(dco, peer_id, tx_id, rx_id, socket_fd, s,
+			     remote, vpn_ipv4, vpn_ipv6);
 }
 
 int ldco_set_peer(ldco_context_t *dco, uint32_t peer_id, int keepalive_interval,

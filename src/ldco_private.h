@@ -180,6 +180,16 @@ void ldco_events_free(struct ldco_context *dco);
 void ldco_sock_peer_gone(struct ldco_context *dco, uint32_t peer_id);
 /* Frame @pkt and queue it on TCP connection @s: 0, or a negative errno */
 int ldco_tcp_queue(struct ldco_socket *s, const uint8_t *pkt, size_t len);
+/* Register @peer_id with the backend on @socket_fd, owned socket @s or
+ * NULL (dco.c, the shims)
+ */
+int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
+			  uint32_t tx_id, uint32_t rx_id, int socket_fd,
+			  struct ldco_socket *s,
+			  const struct sockaddr *local,
+			  const struct sockaddr *remote,
+			  const struct in_addr *vpn_ipv4,
+			  const struct in6_addr *vpn_ipv6);
 int ldco_events_run(struct ldco_context *dco,
 		    int (*backend_process)(struct ldco_context *dco));
 
@@ -199,7 +209,8 @@ void udco_free(struct ldco_context *dco);
 int udco_get_fd(struct ldco_context *dco);
 int udco_process_events(struct ldco_context *dco);
 int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
-		  uint32_t rx_id, int socket_fd, const struct sockaddr *remote,
+		  uint32_t rx_id, int socket_fd, struct ldco_socket *sock,
+		  const struct sockaddr *remote,
 		  const struct in_addr *vpn_ipv4,
 		  const struct in6_addr *vpn_ipv6);
 int udco_set_peer(struct ldco_context *dco, uint32_t peer_id,
