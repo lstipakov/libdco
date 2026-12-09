@@ -75,18 +75,40 @@ struct ldco_pending_event {
  */
 #define LDCO_PENDING_MAX 64
 
+enum ldco_sock_kind {
+	LDCO_SOCK_UDP,
+	LDCO_SOCK_TCP_LISTEN,
+	LDCO_SOCK_TCP, /* a connection, connected or accepted */
+};
+
 /*
- * A transport socket owned by the library (see ldco_udp_open in socket.c).
- * Handles are pointers into ldco_context.socks[], so they stay valid for the
- * context's lifetime; a closed slot is reused by a later open.
+ * A transport socket owned by the library (socket.c).  Handles are pointers
+ * into ldco_context.socks[], so they stay valid for the context's lifetime;
+ * a closed slot is reused by a later open.
  */
 struct ldco_socket {
 	struct ldco_context *dco;
 	int fd;
 	int family; /* AF_INET6 (dual-stack) or AF_INET */
+	enum ldco_sock_kind kind;
 	unsigned int peers; /* peers on it: ldco_socket_close() refuses */
 	bool used;
 	bool closing; /* closed during an event pass: freed when it ends */
+
+	/* TCP connection state */
+	bool connecting; /* non-blocking connect() in flight */
+	bool dead; /* gone: sends fail, socket_closed reported */
+	bool dead_reported; /* socket_closed has fired */
+	int dead_err; /* for socket_closed: 0 or a negative errno */
+	bool want_write; /* EPOLLOUT armed: queued bytes await the socket */
+	struct sockaddr_storage remote;
+	socklen_t remote_len;
+	/* RX: the stream is gathered here and cut into whole packets */
+	uint8_t *rxbuf;
+	size_t rxlen;
+	/* TX: framed bytes [txoff, txlen) await the socket */
+	uint8_t *txbuf;
+	size_t txcap, txoff, txlen;
 };
 
 /* Which owned socket a peer was created on (ldco_new_peer_sock) */
@@ -133,6 +155,14 @@ struct ldco_context {
 	 * udco's epoll set) and every owned transport socket.
 	 */
 	int ev_fd;
+	/* eventfd in ev_fd: a TCP connection died outside an event pass,
+	 * and its socket_closed waits for the next one
+	 */
+	int notify_fd;
+	/* held open by a context with a listener, to refuse connections
+	 * with when out of descriptors
+	 */
+	int spare_fd;
 	bool in_events; /* inside ldco_events_run(): defer socket frees */
 	struct ldco_socket socks[LDCO_MAX_SOCKETS];
 	struct ldco_peer_sock *peer_socks; /* unordered */
@@ -148,6 +178,8 @@ int ldco_events_init(struct ldco_context *dco, int backend_fd);
 void ldco_events_free(struct ldco_context *dco);
 /* A peer is gone, by ldco_del_peer() or the backend: its socket is free */
 void ldco_sock_peer_gone(struct ldco_context *dco, uint32_t peer_id);
+/* Frame @pkt and queue it on TCP connection @s: 0, or a negative errno */
+int ldco_tcp_queue(struct ldco_socket *s, const uint8_t *pkt, size_t len);
 int ldco_events_run(struct ldco_context *dco,
 		    int (*backend_process)(struct ldco_context *dco));
 

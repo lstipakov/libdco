@@ -35,7 +35,7 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	dco = calloc(1, sizeof(*dco));
 	if (!dco)
 		return NULL;
-	dco->ev_fd = -1;
+	dco->ev_fd = dco->notify_fd = dco->spare_fd = -1;
 	strncpy(dco->ifname, ifname, IFNAMSIZ - 1);
 	dco->mode = mode;
 	dco->user_data = user_data;

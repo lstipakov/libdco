@@ -69,15 +69,20 @@ struct ldco_peer_stats {
 };
 
 /**
- * A transport socket owned by the library (see ldco_udp_open()).  Opaque;
- * valid until ldco_socket_close() or ldco_free().  A handle points into a
- * fixed table, so one kept past ldco_socket_close() refers to whatever
- * socket a later ldco_udp_open() puts in its place: drop it on close.
+ * A transport socket owned by the library: a UDP socket (ldco_udp_open()),
+ * a TCP listener (ldco_tcp_listen()) or a TCP connection (ldco_tcp_connect(),
+ * or accepted by a listener).  Opaque; valid until ldco_socket_close() or
+ * ldco_free().  A handle points into a fixed table, so one kept past
+ * ldco_socket_close() refers to whatever socket a later open puts in its
+ * place: drop it on close.
  */
 typedef struct ldco_socket ldco_socket_t;
 
-/** Owned sockets a context holds at once: ldco_udp_open() fails past it */
-#define LDCO_MAX_SOCKETS 32
+/**
+ * Owned sockets a context holds at once, of all kinds: an open fails past
+ * it, and a listener closes the connections it cannot take
+ */
+#define LDCO_MAX_SOCKETS 128
 
 /**
  * Asynchronous event callbacks.
@@ -138,17 +143,38 @@ struct ldco_callbacks {
 		       void *user_data);
 
 	/**
-	 * A control-channel packet arrived on an owned socket (see
-	 * ldco_udp_open()).  Data packets never reach this callback: the
-	 * backend handles them.  @pkt is valid only for the duration of the
-	 * call.  The callback may call ldco_socket_close(), on @sock too.
+	 * A control-channel packet arrived on an owned socket.  Data packets
+	 * never reach this callback: the backend handles them.  On a TCP
+	 * connection @pkt is one packet with its length prefix removed, and
+	 * @src is the connection's remote end.  @pkt is valid only for the
+	 * duration of the call.  The callback may call ldco_socket_close(),
+	 * on @sock too.
 	 */
 	void (*control_rx)(ldco_socket_t *sock, const uint8_t *pkt, size_t len,
 			   const struct sockaddr *src, socklen_t srclen,
 			   void *user_data);
 
 	/**
-	 * Linux only: an owned socket was created, with OS descriptor @fd.
+	 * A TCP listener accepted connection @conn from @src.  The consumer
+	 * owns @conn from here: it keeps it, or refuses it with
+	 * ldco_socket_close().  Without this callback a listener closes
+	 * every connection it accepts.
+	 */
+	void (*tcp_accept)(ldco_socket_t *listener, ldco_socket_t *conn,
+			   const struct sockaddr *src, socklen_t srclen,
+			   void *user_data);
+
+	/**
+	 * TCP connection @sock is gone.  @err is 0 when the remote end
+	 * closed it, else a negative errno (-EBADMSG: bad framing,
+	 * -ENOBUFS: send queue full).  Fires once.  Sends fail until
+	 * ldco_socket_close(); delete its peer first.
+	 */
+	void (*socket_closed)(ldco_socket_t *sock, int err, void *user_data);
+
+	/**
+	 * Linux only: an owned socket was created, with OS descriptor @fd
+	 * (a UDP socket, a TCP listener or a TCP connection).
 	 * For embedders that must act on every transport socket before it
 	 * carries traffic, e.g. Android's VpnService.protect().  The library
 	 * keeps ownership of @fd.
@@ -263,8 +289,10 @@ void ldco_free(ldco_context_t *dco);
  *
  * Add the returned fd to an event loop (epoll, poll, select, …) and
  * call ldco_process_events() when it becomes readable.  It covers the
- * backend's own events and every socket opened with ldco_udp_open(), so
- * those sockets need no polling of their own.
+ * backend's own events and every owned socket (UDP sockets, TCP listeners
+ * and TCP connections), so those sockets need no polling of their own.  It
+ * also becomes readable when a TCP connection fails outside
+ * ldco_process_events(), so that socket_closed can report it.
  *
  * @return  fd ≥ 0, or -1 on error
  */
@@ -288,16 +316,22 @@ int ldco_process_events(ldco_context_t *dco);
 /* ------------------------------------------------------------------ */
 
 /*
- * The library can own the consumer's UDP transport sockets.  It then polls
- * them (through ldco_get_fd()), drains them in ldco_process_events(),
- * handles data packets itself and hands control packets to the control_rx
- * callback.  The consumer sends its control packets with
- * ldco_socket_send() and registers peers with ldco_new_peer_sock().
+ * The library owns the consumer's transport sockets: UDP sockets, TCP
+ * listeners and TCP connections.  It polls them (through ldco_get_fd()),
+ * drains them in ldco_process_events(), handles data packets itself and
+ * hands control packets to the control_rx callback.  The consumer sends its
+ * control packets with ldco_socket_send() and registers each peer on its
+ * socket with ldco_new_peer_sock().  TCP peers still use consumer-owned
+ * sockets (ldco_new_peer(), ldco_rx()).
  *
  * This keeps the transport behind the library's API, so a backend whose
  * data plane owns the sockets itself can be used without changing the
- * consumer.  TCP peers still use consumer-owned sockets (ldco_new_peer(),
- * ldco_rx()).
+ * consumer.
+ *
+ * Over TCP every packet, control and data, travels on the one stream with
+ * a 2-byte big-endian length prefix.  The library adds and removes the
+ * prefix and keeps one ordered send queue per connection, so the
+ * consumer only ever sees whole packets.
  */
 
 /**
@@ -316,12 +350,40 @@ int ldco_process_events(ldco_context_t *dco);
 ldco_socket_t *ldco_udp_open(ldco_context_t *dco, uint16_t port, int bufsize);
 
 /**
+ * ldco_tcp_listen - open a TCP listener owned by the library
+ *
+ * Listens on @port on all addresses, dual-stack IPv6 (IPv4 where IPv6 is
+ * unavailable).  Each connection it accepts goes to the tcp_accept
+ * callback.  The socket_created callback fires for the listener before
+ * this returns, and for each accepted connection before tcp_accept.
+ *
+ * @return  the listener, or NULL with errno set: EMFILE when the context
+ *          already holds LDCO_MAX_SOCKETS sockets
+ */
+ldco_socket_t *ldco_tcp_listen(ldco_context_t *dco, uint16_t port);
+
+/**
+ * ldco_tcp_connect - start a TCP connection owned by the library
+ *
+ * Connects to @dst without blocking.  Packets sent with ldco_socket_send()
+ * before the connection is up are queued and go out once it is; if it
+ * fails, the socket_closed callback reports it.  The socket_created
+ * callback fires before this returns.
+ *
+ * @return  the connection, or NULL with errno set: EMFILE when the context
+ *          already holds LDCO_MAX_SOCKETS sockets
+ */
+ldco_socket_t *ldco_tcp_connect(ldco_context_t *dco, const struct sockaddr *dst,
+				socklen_t dstlen);
+
+/**
  * ldco_socket_close - close an owned socket
  *
  * Refused while a peer created on it with ldco_new_peer_sock() remains:
- * delete those peers first (ldco_del_peer()), or wait for their peer_del.
- * Safe from within any callback, including control_rx for this socket.
- * ldco_free() closes the sockets that are still open, peers or not.
+ * delete those peers first (ldco_del_peer()), or wait for their peer_del.  A TCP
+ * connection's unsent packets are dropped.  Safe from within any callback,
+ * including control_rx for this socket.  ldco_free() closes the sockets
+ * that are still open, peers or not.
  *
  * @return  0; -EBUSY while the socket has peers; -EBADF if it is not open;
  *          -EINVAL if it belongs to another context
@@ -332,7 +394,8 @@ int ldco_socket_close(ldco_context_t *dco, ldco_socket_t *sock);
  * ldco_socket_family - the socket's address family
  *
  * @return  AF_INET6 for a dual-stack socket (IPv4 peers appear as
- *          IPv4-mapped addresses), AF_INET for an IPv4-only one
+ *          IPv4-mapped addresses), AF_INET for an IPv4-only one; for a TCP
+ *          connection, the family of its addresses
  */
 int ldco_socket_family(const ldco_socket_t *sock);
 
@@ -350,8 +413,15 @@ int ldco_socket_local(const ldco_socket_t *sock, struct sockaddr *addr,
 /**
  * ldco_socket_send - send one control-channel packet from an owned socket
  *
- * @return  0 on success, negative errno on failure (-EINVAL for a socket
- *          of another context)
+ * UDP: one datagram to @dst.  TCP connection: the packet is framed and
+ * queued on the connection's ordered send queue, behind data packets
+ * already there; @dst is ignored and may be NULL.
+ *
+ * @return  0 on success, negative errno on failure: -EINVAL for a socket
+ *          of another context or a listener; for a TCP connection,
+ *          -ENOTCONN once it is gone, -EMSGSIZE for an empty packet or one
+ *          over 65535 bytes, -ENOBUFS when its send queue overflows (the
+ *          connection is then dropped, and socket_closed reports it)
  */
 int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *sock,
 		     const uint8_t *pkt, size_t len, const struct sockaddr *dst,
