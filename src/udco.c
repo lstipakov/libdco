@@ -19,12 +19,11 @@
  *
  * Unlike the kernel, udco cannot intercept data packets below the socket:
  * the library reads its owned sockets (socket.c) and feeds every P_DATA_*
- * packet in via udco_rx(), and a consumer reading its own sockets feeds
- * them in via ldco_rx().  Over TCP data packets go out on an owned
- * connection's send queue (ldco_tcp_queue()), or on a consumer-owned one
- * through the data_tx callback.  The tun-side TX path and the timers run
- * from ldco_process_events() (epoll fd: tun + 1s timerfd), so all
- * callbacks fire from within ldco_process_events(), as the API promises.
+ * packet in via udco_rx(); over TCP its data packets go out on the
+ * connection's send queue (ldco_tcp_queue()).  The tun-side TX path and
+ * the timers run from ldco_process_events() (epoll fd: tun + 1s timerfd),
+ * so all callbacks fire from within ldco_process_events(), as the API
+ * promises.
  *
  * Intended for platforms without the ovpn module — most notably Android,
  * where the data plane must run in userspace over the fd provided by
@@ -114,7 +113,7 @@ struct udco_peer {
 	uint32_t rx_id; /* matched on RX (per socket) */
 	int sockfd;
 	struct ldco_socket *sock; /* the owned socket sockfd belongs to, or NULL */
-	bool is_tcp; /* TCP stream peer: TX via a send queue, not sendto() */
+	bool is_tcp; /* TCP stream peer: TX via its send queue, not sendto() */
 	struct sockaddr_storage remote;
 	socklen_t remote_len;
 	bool float_pending; /* remote changed, not yet reported */
@@ -506,8 +505,8 @@ static int replay_check(struct udco_key *k, uint32_t id)
 /* TX path: encrypt one payload and send it to a peer                   */
 /* ------------------------------------------------------------------ */
 
-static int udco_peer_tx(struct ldco_context *dco, struct udco_peer *p,
-			const uint8_t *payload, size_t plen)
+static int udco_peer_tx(struct udco_peer *p, const uint8_t *payload,
+			size_t plen)
 {
 	struct udco_key *k = &p->keys[LDCO_KEY_SLOT_PRIMARY];
 	uint8_t out[UDCO_HDR_SIZE + UDCO_MAX_PKT];
@@ -547,18 +546,11 @@ static int udco_peer_tx(struct ldco_context *dco, struct udco_peer *p,
 
 	size_t outlen = UDCO_HDR_SIZE + plen;
 
-	if (p->is_tcp && p->sock) {
+	if (p->is_tcp) {
 		/* Framed onto the connection's send queue, which control
 		 * packets share, so frames never interleave
 		 */
 		if (ldco_tcp_queue(p->sock, out, outlen) < 0)
-			return -ENOBUFS;
-	} else if (p->is_tcp) {
-		/* A consumer-owned TCP socket: the consumer frames and
-		 * queues it on its stream
-		 */
-		if (dco->cbs.data_tx(p->peer_id, out, outlen,
-				     dco->user_data) < 0)
 			return -ENOBUFS;
 	} else {
 		ssize_t n = sendto(p->sockfd, out, outlen, 0,
@@ -704,7 +696,7 @@ static void udco_tun_tx(struct ldco_context *dco, uint8_t *pkt, size_t len)
 
 	snat_tx(p, pkt, len);
 
-	if (udco_peer_tx(dco, p, pkt, len) == 0) {
+	if (udco_peer_tx(p, pkt, len) == 0) {
 		p->stats.vpn_tx_packets++;
 		p->stats.vpn_tx_bytes += len;
 	}
@@ -850,7 +842,7 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 #define UDCO_RX_CAP 1024 /* max datagrams processed per call (fairness) */
 
 int udco_rx_socket(struct ldco_context *dco, int socket_fd,
-		   ldco_control_cb on_control, void *user_data)
+		   udco_control_cb on_control, void *user_data)
 {
 	static uint8_t bufs[UDCO_RX_BATCH][UDCO_MAX_PKT];
 	static struct iovec iov[UDCO_RX_BATCH];
@@ -974,7 +966,7 @@ static void udco_timer_tick(struct ldco_context *dco)
 
 		if (p->keepalive_interval > 0 &&
 		    now - p->last_tx >= p->keepalive_interval)
-			udco_peer_tx(dco, p, udco_keepalive_msg,
+			udco_peer_tx(p, udco_keepalive_msg,
 				     UDCO_KEEPALIVE_SIZE);
 	}
 }
@@ -1050,9 +1042,9 @@ int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 		return -ENOSPC;
 
 	/* Infer the transport from the socket type, as the kernel does.  A
-	 * TCP peer is sent through its owned connection's send queue, or
-	 * else the data_tx callback, and needs no remote address; a UDP
-	 * peer is sent with sendto() and must have one.
+	 * TCP peer is sent through its owned connection's send queue and
+	 * needs no remote address; a UDP peer is sent with sendto() and
+	 * must have one.
 	 */
 	int sotype = 0;
 	socklen_t stlen = sizeof(sotype);
@@ -1060,7 +1052,7 @@ int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 				 &stlen) == 0 &&
 		      sotype == SOCK_STREAM;
 
-	if (is_tcp && !sock && !dco->cbs.data_tx)
+	if (is_tcp && !sock)
 		return -EINVAL; /* TCP peer with no way to send */
 	if (!is_tcp && !remote)
 		return -EINVAL;

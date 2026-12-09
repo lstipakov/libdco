@@ -228,8 +228,12 @@ int udco_del_key(struct ldco_context *dco, uint32_t peer_id,
 		 ldco_key_slot_t slot);
 int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 	    size_t len, const struct sockaddr *src, socklen_t srclen);
+/* A drained datagram that is not a data packet, for udco_rx_socket() */
+typedef void (*udco_control_cb)(int socket_fd, const uint8_t *pkt, size_t len,
+				const struct sockaddr *src, socklen_t srclen,
+				void *user_data);
 int udco_rx_socket(struct ldco_context *dco, int socket_fd,
-		   ldco_control_cb on_control, void *user_data);
+		   udco_control_cb on_control, void *user_data);
 int udco_route_add(struct ldco_context *dco, uint32_t peer_id, int family,
 		   const uint8_t *addr, int prefixlen);
 int udco_peer_set_snat(struct ldco_context *dco, uint32_t peer_id, int family,

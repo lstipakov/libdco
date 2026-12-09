@@ -126,25 +126,6 @@ struct ldco_callbacks {
 			   void *user_data);
 
 	/**
-	 * Userspace backend, TCP peers on consumer-owned sockets only (a
-	 * peer on an owned connection uses its send queue): hand one
-	 * fully-built data
-	 * packet back to the consumer to transmit.  Called from within
-	 * ldco_process_events() in place of the UDP sendto().  Over TCP the
-	 * control and data packets share one byte stream owned by the
-	 * consumer, so udco must not write the socket itself: the consumer
-	 * prepends the 2-byte big-endian length prefix and enqueues @buf on
-	 * that peer's ordered send buffer.  @buf is the bare data packet
-	 * (the length prefix is NOT included).  Never fires for UDP peers
-	 * or on the kernel backend.  A TCP peer cannot be created (see
-	 * ldco_new_peer()) unless this callback is set.
-	 *
-	 * @return  0 when enqueued, negative errno to drop the packet.
-	 */
-	int (*data_tx)(uint32_t peer_id, const void *buf, size_t len,
-		       void *user_data);
-
-	/**
 	 * A control-channel packet arrived on an owned socket.  Data packets
 	 * never reach this callback: the backend handles them.  On a TCP
 	 * connection @pkt is one packet with its length prefix removed, and
@@ -197,18 +178,8 @@ typedef struct ldco_context ldco_context_t;
  * encrypt/decrypt, replay protection, keepalive, inner-IP routing) runs in
  * this process, wire-compatible with kernel DCO and stock OpenVPN.  Meant
  * for platforms without the ovpn kernel module (e.g. Android).  The API is
- * identical.  On sockets the library owns (ldco_udp_open()) udco receives
- * data packets itself.  A consumer that keeps its own sockets has one extra
- * obligation: it must feed every received P_DATA datagram to ldco_rx() —
- * unlike the kernel, udco cannot intercept data packets below the socket.
- *
- * For a TCP peer (the socket is a connected SOCK_STREAM) the consumer
- * additionally owns the byte-stream framing: it deframes the 2-byte
- * big-endian length prefix on the wire, feeds each complete P_DATA packet
- * to ldco_rx(), and supplies the data_tx callback so udco can hand data
- * packets back for the consumer to length-prefix and enqueue on the shared
- * control+data stream.  The transport (UDP vs TCP) is inferred from the
- * socket type, so ldco_new_peer() takes no extra argument.
+ * identical: the library owns every transport socket, so it receives and
+ * sends data packets itself on either backend.
  */
 
 /**
@@ -428,59 +399,6 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *sock,
 		     const uint8_t *pkt, size_t len, const struct sockaddr *dst,
 		     socklen_t dstlen);
 
-/**
- * ldco_rx - hand an inbound data-channel datagram to the backend
- *
- * Userspace backend only (see "Backend selection" above): the consumer
- * reads its UDP sockets and must pass every datagram whose opcode is
- * P_DATA_V1/P_DATA_V2 (first byte >> 3 is 6 or 9) to this function for
- * decryption and delivery to the tun device.  With the kernel backend
- * data packets never surface on the socket and this call is a no-op.
- *
- * @socket_fd  the socket the datagram arrived on (disambiguates peers
- *             that share an rx_id, mirroring the kernel's demux)
- * @pkt/@len   the raw datagram.  Over TCP the consumer strips the 2-byte
- *             length prefix first and passes exactly one P_DATA packet
- *             per call (the one-packet-per-call contract is unchanged).
- * @src/@srclen sender transport address
- *
- * @return  0 when consumed, negative errno when dropped
- */
-int ldco_rx(ldco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
-	   const struct sockaddr *src, socklen_t srclen);
-
-/**
- * Control-packet callback for ldco_rx_socket().  Invoked for every datagram
- * drained from the socket that is NOT a data packet (i.e. a control-channel
- * packet the consumer must process itself).  @pkt is valid only for the
- * duration of the call.
- */
-typedef void (*ldco_control_cb)(int socket_fd, const uint8_t *pkt, size_t len,
-				const struct sockaddr *src, socklen_t srclen,
-				void *user_data);
-
-/**
- * ldco_rx_socket - drain a socket, handling the data fast path internally
- *
- * Userspace backend fast path: instead of the consumer reading the socket
- * one datagram at a time and calling ldco_rx() per packet, it calls this
- * once when @socket_fd is readable.  libdco batch-drains the socket
- * (recvmmsg), decrypts and delivers every data packet to the tun device
- * itself, and invokes @on_control only for the (rare) control-channel
- * packets, which the consumer still processes.  This keeps the hot receive
- * loop identical and optimal across all userspace consumers.
- *
- * The consumer keeps ownership of its event loop: it decides when the
- * socket is readable and still handles the control channel (TLS, etc.).
- * On the kernel backend data packets never surface here, so every drained
- * packet is delivered to @on_control.
- *
- * @return  number of datagrams processed, or negative errno on a fatal
- *          socket error
- */
-int ldco_rx_socket(ldco_context_t *dco, int socket_fd,
-		   ldco_control_cb on_control, void *user_data);
-
 /* ------------------------------------------------------------------ */
 /* Peer management                                                      */
 /* ------------------------------------------------------------------ */
@@ -689,9 +607,7 @@ int ldco_is_available(void);
  * ldco_is_userspace - report whether the userspace (udco) backend is active
  *
  * @return  1 if this context runs the in-process userspace data plane,
- *          0 for the kernel backend.  Lets a consumer choose the udco fast
- *          path (ldco_rx_socket) only when data actually surfaces in
- *          userspace.
+ *          0 for the kernel backend
  */
 int ldco_is_userspace(ldco_context_t *dco);
 
