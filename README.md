@@ -52,20 +52,21 @@ reports which one is active.
 
 ## Transport sockets
 
-libdco can own the UDP transport sockets: `ldco_udp_open()` opens one, and
-`ldco_get_fd()` then covers it too. `ldco_process_events()` drains every
-readable socket, handles the data packets itself on either backend, and hands
-only control packets to the `control_rx` callback. The application sends its
-control packets with `ldco_socket_send()` and registers peers with
-`ldco_new_peer_sock()`. This keeps the transport behind libdco's API, so a
-backend whose data plane owns the sockets itself can be added without changing
-the application.
+libdco owns the application's transport sockets: `ldco_udp_open()` opens a
+UDP socket, `ldco_tcp_listen()` a TCP listener, whose connections arrive
+through the `tcp_accept` callback, and `ldco_tcp_connect()` a TCP connection.
+`ldco_get_fd()` covers them all. `ldco_process_events()` drains every readable
+socket, handles the data packets itself on either backend, and hands only
+control packets to the `control_rx` callback. The application sends its
+control packets with `ldco_socket_send()` and registers each peer on its
+socket with `ldco_new_peer()`. This keeps the transport behind libdco's API,
+so a backend whose data plane owns the sockets itself can be added without
+changing the application.
 
-An application that keeps its own sockets (TCP peers, for now) registers them
-with `ldco_new_peer()` instead. With udco the data packets then surface on its
-sockets, and it hands every received data packet to libdco: either one at a
-time with `ldco_rx()`, or by letting `ldco_rx_socket()` drain a readable
-socket in batches and return only the control packets.
+Over TCP libdco adds and removes the 2-byte length prefix, and keeps one
+ordered send queue per connection that control and data packets share. A
+connection that fails or closes is reported once through the `socket_closed`
+callback; the application then deletes its peer and closes the socket.
 
 udco currently supports AES-GCM keys and up to 32 peers per interface.
 
@@ -98,8 +99,8 @@ ldco_socket_t *sock = ldco_udp_open(dco, 1194, 0);
 ldco_socket_send(dco, sock, pkt, len, (struct sockaddr *)&remote, remote_len);
 
 /* once the control channel has authenticated the peer and derived keys */
-ldco_new_peer_sock(dco, peer_id, peer_id, peer_id, sock, NULL,
-		   (struct sockaddr *)&remote, &peer_vpn_ip4, NULL);
+ldco_new_peer(dco, peer_id, peer_id, peer_id, sock, NULL,
+	      (struct sockaddr *)&remote, &peer_vpn_ip4, NULL);
 ldco_new_key(dco, peer_id, key_id, LDCO_KEY_SLOT_PRIMARY,
 	     LDCO_CIPHER_AES_GCM, enc_key, 32, enc_nonce_tail,
 	     dec_key, 32, dec_nonce_tail);
