@@ -432,10 +432,14 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *sock,
  * @vpn_ipv4   peer's inner VPN IPv4 address (may be NULL)
  * @vpn_ipv6   peer's inner VPN IPv6 address (may be NULL)
  *
+ * On the kernel backend a TCP connection's send queue is sent first,
+ * waiting up to a second.
+ *
  * @return  0 on success, negative errno on failure (-EINVAL for a socket
  *          of another context, a listener, or a missing or extra @remote;
  *          on a TCP connection, -ENOTCONN when it is not up or is gone,
- *          -EBUSY when it already carries a peer)
+ *          -EBUSY when it already carries a peer, -ETIMEDOUT when its
+ *          send queue could not be sent)
  */
 int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		  uint32_t rx_id, ldco_socket_t *sock,

@@ -38,11 +38,13 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ldco_private.h"
@@ -387,6 +389,20 @@ static void tcp_dispatch(struct ldco_socket *s, const uint8_t *pkt, size_t len)
 				    s->remote_len, dco->user_data);
 }
 
+/*
+ * How much tcp_read() may take in one recv().  On the kernel backend
+ * ovpn takes the stream over once a peer is attached, from control_rx
+ * mid-read, so until then stop at the end of the current packet.
+ */
+static size_t tcp_read_size(const struct ldco_socket *s)
+{
+	if (s->dco->udco || s->peers)
+		return TCP_RXBUF_SIZE - s->rxlen;
+	if (s->rxlen < 2)
+		return 2 - s->rxlen;
+	return 2 + (((size_t)s->rxbuf[0] << 8) | s->rxbuf[1]) - s->rxlen;
+}
+
 /* Read what the stream has and dispatch every whole packet in it */
 static void tcp_read(struct ldco_socket *s)
 {
@@ -400,8 +416,8 @@ static void tcp_read(struct ldco_socket *s)
 	}
 	/* level-triggered: a socket left readable comes back next pass */
 	for (size_t total = 0; total < TCP_RX_BUDGET;) {
-		ssize_t n = recv(s->fd, s->rxbuf + s->rxlen,
-				 TCP_RXBUF_SIZE - s->rxlen, MSG_DONTWAIT);
+		ssize_t n = recv(s->fd, s->rxbuf + s->rxlen, tcp_read_size(s),
+				 MSG_DONTWAIT);
 
 		if (n == 0) {
 			tcp_kill(s, 0); /* the remote end closed it */
@@ -858,6 +874,36 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *s, const uint8_t *pkt,
 	}
 }
 
+/*
+ * Send all of @s's queue within @ms milliseconds: once ovpn owns the
+ * stream, its data packets could split a half-sent packet.
+ */
+static int tcp_drain(struct ldco_socket *s, int ms)
+{
+	struct timespec ts;
+	long end;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	end = ts.tv_sec * 1000L + ts.tv_nsec / 1000000 + ms;
+	for (;;) {
+		int ret = tcp_flush(s);
+
+		if (ret < 0)
+			return ret;
+		if (s->txoff == s->txlen)
+			return 0;
+
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		long left = end - (ts.tv_sec * 1000L + ts.tv_nsec / 1000000);
+		struct pollfd pfd = { .fd = s->fd, .events = POLLOUT };
+
+		if (left <= 0)
+			return -ETIMEDOUT;
+		if (poll(&pfd, 1, (int)left) < 0 && errno != EINTR)
+			return -errno;
+	}
+}
+
 int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		  uint32_t rx_id, ldco_socket_t *s,
 		  const struct sockaddr *local, const struct sockaddr *remote,
@@ -880,6 +926,11 @@ int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 			return -ENOTCONN;
 		if (s->peers)
 			return -EBUSY; /* one peer per connection */
+		if (!dco->udco) {
+			ret = tcp_drain(s, 1000);
+			if (ret < 0)
+				return ret;
+		}
 		break;
 	default:
 		return -EINVAL;
