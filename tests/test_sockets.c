@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * libdco — tests for the library-owned UDP sockets (socket.c)
+ * libdco — tests for the library-owned sockets (socket.c): UDP sockets, TCP
+ * listeners and TCP connections
  *
  * Runs the userspace backend without a tun device
  * (ldco_userspace_defer_tun), so it needs no privileges: every check sends
- * datagrams between owned sockets over loopback and drives the library
- * through ldco_get_fd() / ldco_process_events(), as a consumer does.
+ * packets between sockets over loopback and drives the library through
+ * ldco_get_fd() / ldco_process_events(), as a consumer does.
  *
  * Copyright (C) 2026 Clavenza Srl
  * Author: Lev Stipakov <lev@lestisoftware.fi>
@@ -21,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -52,9 +54,23 @@ struct state {
 	struct {
 		ldco_socket_t *sock;
 		uint8_t pkt[64];
-		size_t len;
+		size_t len; /* of pkt[], at most 64 */
+		size_t full_len; /* of the packet */
 		uint16_t src_port;
 	} rx[MAX_RX];
+
+	/* tcp_accept */
+	int naccepted;
+	ldco_socket_t *accepted[MAX_RX];
+	uint16_t accepted_port[MAX_RX];
+	bool refuse; /* close each accepted connection at once */
+
+	/* socket_closed */
+	int nclosed;
+	struct {
+		ldco_socket_t *sock;
+		int err;
+	} closed[MAX_RX];
 
 	/* control_rx behaviour knobs */
 	ldco_socket_t *pair[2]; /* first of the two to receive closes the
@@ -98,6 +114,7 @@ static void on_control_rx(ldco_socket_t *sock, const uint8_t *pkt, size_t len,
 	if (st->nrx < MAX_RX) {
 		st->rx[st->nrx].sock = sock;
 		st->rx[st->nrx].len = len < 64 ? len : 64;
+		st->rx[st->nrx].full_len = len;
 		memcpy(st->rx[st->nrx].pkt, pkt, st->rx[st->nrx].len);
 		st->rx[st->nrx].src_port = sa_port(src);
 	}
@@ -119,10 +136,42 @@ static void on_control_rx(ldco_socket_t *sock, const uint8_t *pkt, size_t len,
 	}
 }
 
+static void on_tcp_accept(ldco_socket_t *listener, ldco_socket_t *conn,
+			  const struct sockaddr *src, socklen_t srclen,
+			  void *user_data)
+{
+	struct state *st = user_data;
+
+	(void)listener;
+	(void)srclen;
+	if (st->refuse) {
+		ldco_socket_close(st->dco, conn);
+		return;
+	}
+	if (st->naccepted < MAX_RX) {
+		st->accepted[st->naccepted] = conn;
+		st->accepted_port[st->naccepted] = sa_port(src);
+	}
+	st->naccepted++;
+}
+
+static void on_socket_closed(ldco_socket_t *sock, int err, void *user_data)
+{
+	struct state *st = user_data;
+
+	if (st->nclosed < MAX_RX) {
+		st->closed[st->nclosed].sock = sock;
+		st->closed[st->nclosed].err = err;
+	}
+	st->nclosed++;
+}
+
 static ldco_context_t *new_ctx(struct state *st)
 {
 	struct ldco_callbacks cbs = {
 		.control_rx = on_control_rx,
+		.tcp_accept = on_tcp_accept,
+		.socket_closed = on_socket_closed,
 		.socket_created = on_socket_created,
 	};
 
@@ -186,12 +235,12 @@ static long now_ms(void)
 	return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* Run the event loop until @want packets have been delivered or @ms pass */
-static void pump(struct state *st, int want, int ms)
+/* Run the event loop until *@count reaches @want or @ms pass */
+static void pump_until(struct state *st, const int *count, int want, int ms)
 {
 	long end = now_ms() + ms;
 
-	while (st->nrx < want) {
+	while (*count < want) {
 		long left = end - now_ms();
 
 		if (left <= 0)
@@ -203,6 +252,12 @@ static void pump(struct state *st, int want, int ms)
 		if (poll(&pfd, 1, (int)left) > 0)
 			ldco_process_events(st->dco);
 	}
+}
+
+/* Run the event loop until @want packets have been delivered or @ms pass */
+static void pump(struct state *st, int want, int ms)
+{
+	pump_until(st, &st->nrx, want, ms);
 }
 
 /* Control packets: P_CONTROL_HARD_RESET_CLIENT_V2 (opcode 7); data: P_DATA_V2
@@ -510,6 +565,487 @@ static void test_free_closes(void)
 	CHECK(!fd_open(f0) && !fd_open(f1));
 }
 
+/* ------------------------------------------------------------------ */
+/* TCP                                                                  */
+/* ------------------------------------------------------------------ */
+
+/* A plain (not library-owned) TCP client connected to @listener */
+static int raw_connect(ldco_socket_t *listener)
+{
+	struct sockaddr_storage dst;
+	socklen_t dl = loopback(ldco_socket_family(listener),
+				bound_port(listener), &dst);
+	int fd = socket(dst.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+	if (fd < 0)
+		return -1;
+	if (connect(fd, (struct sockaddr *)&dst, dl) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* The local port of plain socket @fd */
+static uint16_t fd_port(int fd)
+{
+	struct sockaddr_storage ss;
+	socklen_t sl = sizeof(ss);
+
+	if (getsockname(fd, (struct sockaddr *)&ss, &sl) < 0)
+		return 0;
+	return sa_port((struct sockaddr *)&ss);
+}
+
+/* Write @len bytes to plain socket @fd */
+static bool raw_write(int fd, const void *buf, size_t len)
+{
+	return write(fd, buf, len) == (ssize_t)len;
+}
+
+/* Read one length-prefixed packet off plain socket @fd, waiting up to 2 s
+ * while pumping the library: its length, or -1
+ */
+static ssize_t raw_read_pkt(struct state *st, int fd, uint8_t *buf,
+			    size_t cap)
+{
+	uint8_t stream[2 + 4096];
+	size_t have = 0;
+	long end = now_ms() + 2000;
+
+	while (now_ms() < end) {
+		struct pollfd pfd[2] = {
+			{ .fd = fd, .events = POLLIN },
+			{ .fd = ldco_get_fd(st->dco), .events = POLLIN },
+		};
+
+		if (poll(pfd, 2, 50) <= 0)
+			continue;
+		if (pfd[1].revents & POLLIN)
+			ldco_process_events(st->dco);
+		if (!(pfd[0].revents & POLLIN))
+			continue;
+
+		ssize_t n = read(fd, stream + have, sizeof(stream) - have);
+
+		if (n <= 0)
+			return -1;
+		have += (size_t)n;
+		if (have >= 2) {
+			size_t plen = ((size_t)stream[0] << 8) | stream[1];
+
+			if (plen > cap)
+				return -1;
+			if (have >= 2 + plen) {
+				memcpy(buf, stream + 2, plen);
+				return (ssize_t)plen;
+			}
+		}
+	}
+	return -1;
+}
+
+/* A connection made with ldco_tcp_connect() reaches a library listener;
+ * control packets go both ways as whole packets, including one queued
+ * before the connection was up; a data packet does not reach control_rx. */
+static void test_tcp_control(void)
+{
+	struct state st;
+	ldco_context_t *dco = new_ctx(&st);
+	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	struct sockaddr_storage dst;
+
+	CHECK(l != NULL);
+	if (!l)
+		goto out;
+	CHECK(st.nfds == 1);
+
+	socklen_t dl = loopback(ldco_socket_family(l), bound_port(l), &dst);
+	ldco_socket_t *c = ldco_tcp_connect(dco, (struct sockaddr *)&dst, dl);
+
+	CHECK(c != NULL && c != l);
+	if (!c)
+		goto out;
+	CHECK(st.nfds == 2);
+	/* queued at once, whether or not the connection is up yet */
+	CHECK(ldco_socket_send(dco, c, DATA, sizeof(DATA), NULL, 0) == 0);
+	CHECK(ldco_socket_send(dco, c, CTRL1, sizeof(CTRL1), NULL, 0) == 0);
+
+	pump_until(&st, &st.naccepted, 1, 2000);
+	CHECK(st.naccepted == 1);
+	CHECK(st.nfds == 3);
+	pump(&st, 1, 2000);
+	pump(&st, 2, 200); /* a second delivery would be the data packet */
+	CHECK(st.nrx == 1);
+	if (st.naccepted != 1 || st.nrx != 1)
+		goto out;
+
+	ldco_socket_t *a = st.accepted[0];
+	struct sockaddr_storage cl;
+	socklen_t cll = sizeof(cl);
+
+	CHECK(ldco_socket_local(c, (struct sockaddr *)&cl, &cll) == 0);
+	CHECK(st.accepted_port[0] == sa_port((struct sockaddr *)&cl));
+	CHECK(st.rx[0].sock == a);
+	CHECK(st.rx[0].full_len == sizeof(CTRL1) &&
+	      !memcmp(st.rx[0].pkt, CTRL1, sizeof(CTRL1)));
+	CHECK(st.rx[0].src_port == st.accepted_port[0]);
+
+	/* and the other way round; the listener takes no sends */
+	CHECK(ldco_socket_send(dco, a, CTRL2, sizeof(CTRL2), NULL, 0) == 0);
+	CHECK(ldco_socket_send(dco, l, CTRL2, sizeof(CTRL2), NULL, 0) ==
+	      -EINVAL);
+	pump(&st, 2, 2000);
+	CHECK(st.nrx == 2);
+	CHECK(st.rx[1].sock == c && st.rx[1].src_port == bound_port(l));
+	CHECK(st.nclosed == 0);
+out:
+	ldco_free(dco);
+}
+
+/* The stream is cut into whole packets however it arrives: a packet split
+ * across writes, several packets in one write, a large packet; and what the
+ * library sends carries the length prefix. */
+static void test_tcp_framing(void)
+{
+	struct state st;
+	ldco_context_t *dco = new_ctx(&st);
+	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	static uint8_t big[2 + 3000];
+	int fd = -1;
+
+	CHECK(l != NULL);
+	if (!l)
+		goto out;
+	fd = raw_connect(l);
+	CHECK(fd >= 0);
+	if (fd < 0)
+		goto out;
+	pump_until(&st, &st.naccepted, 1, 2000);
+	CHECK(st.naccepted == 1);
+	CHECK(st.accepted_port[0] == fd_port(fd));
+
+	/* one packet, a byte at a time */
+	uint8_t one[2 + sizeof(CTRL1)] = { 0, sizeof(CTRL1) };
+
+	memcpy(one + 2, CTRL1, sizeof(CTRL1));
+	for (size_t i = 0; i < sizeof(one); i++) {
+		CHECK(raw_write(fd, one + i, 1));
+		pump(&st, 1, 20);
+	}
+	pump(&st, 1, 2000);
+	CHECK(st.nrx == 1 && st.rx[0].full_len == sizeof(CTRL1));
+
+	/* two packets in one write */
+	uint8_t two[2 * (2 + sizeof(CTRL2))] = { 0, sizeof(CTRL2) };
+
+	memcpy(two + 2, CTRL2, sizeof(CTRL2));
+	two[2 + sizeof(CTRL2)] = 0;
+	two[3 + sizeof(CTRL2)] = sizeof(CTRL3);
+	memcpy(two + 4 + sizeof(CTRL2), CTRL3, sizeof(CTRL3));
+	CHECK(raw_write(fd, two, sizeof(two)));
+	pump(&st, 3, 2000);
+	CHECK(st.nrx == 3);
+	CHECK(!memcmp(st.rx[1].pkt, CTRL2, sizeof(CTRL2)));
+	CHECK(!memcmp(st.rx[2].pkt, CTRL3, sizeof(CTRL3)));
+
+	/* a large one, in two writes */
+	big[0] = 3000 >> 8;
+	big[1] = 3000 & 0xff;
+	big[2] = 7 << 3;
+	CHECK(raw_write(fd, big, 1000));
+	pump(&st, 4, 50);
+	CHECK(raw_write(fd, big + 1000, sizeof(big) - 1000));
+	pump(&st, 4, 2000);
+	CHECK(st.nrx == 4 && st.rx[3].full_len == 3000);
+
+	/* sent by the library: framed */
+	uint8_t got[64];
+
+	CHECK(ldco_socket_send(dco, st.accepted[0], CTRL2, sizeof(CTRL2),
+			       NULL, 0) == 0);
+	CHECK(raw_read_pkt(&st, fd, got, sizeof(got)) ==
+	      (ssize_t)sizeof(CTRL2));
+	CHECK(!memcmp(got, CTRL2, sizeof(CTRL2)));
+	CHECK(st.nclosed == 0);
+out:
+	if (fd >= 0)
+		close(fd);
+	ldco_free(dco);
+}
+
+/* A connection with more queued than one pass may read is drained over
+ * several passes, whole. */
+static void test_tcp_budget(void)
+{
+	enum { PLEN = 1000, QUEUED = 512 * 1024 };
+	struct state st;
+	ldco_context_t *dco = new_ctx(&st);
+	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	static uint8_t frame[2 + PLEN] = { PLEN >> 8, PLEN & 0xff, 7 << 3 };
+	int fd = -1, frames = 0;
+
+	CHECK(l != NULL);
+	if (!l)
+		goto out;
+	fd = raw_connect(l);
+	CHECK(fd >= 0);
+	if (fd < 0)
+		goto out;
+	pump_until(&st, &st.naccepted, 1, 2000);
+	CHECK(st.naccepted == 1);
+	if (st.naccepted != 1)
+		goto out;
+	/* 1 MiB: the sender's buffer keeps the reader's topped up */
+	for (; frames * (int)sizeof(frame) < 2 * QUEUED; frames++)
+		CHECK(raw_write(fd, frame, sizeof(frame)));
+
+	struct pollfd pfd = { .fd = ldco_get_fd(dco), .events = POLLIN };
+
+	CHECK(poll(&pfd, 1, 2000) == 1);
+	ldco_process_events(dco);
+	CHECK(st.nrx > 0 && st.nrx * (int)sizeof(frame) < QUEUED);
+	pump(&st, frames, 5000);
+	CHECK(st.nrx == frames);
+	CHECK(st.nclosed == 0);
+out:
+	if (fd >= 0)
+		close(fd);
+	ldco_free(dco);
+}
+
+/* A send queue the other end does not drain: data packets are dropped and
+ * control packets still go, until they overflow it too and kill it. */
+static void test_tcp_full_queue(void)
+{
+	enum { PLEN = 60000 };
+	struct state st;
+	ldco_context_t *dco = new_ctx(&st);
+	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	static uint8_t data[PLEN] = { 9 << 3 }, ctrl[PLEN] = { 7 << 3 };
+	int fd = -1, ret = 0;
+
+	CHECK(l != NULL);
+	if (!l)
+		goto out;
+	fd = raw_connect(l);
+	CHECK(fd >= 0);
+	if (fd < 0)
+		goto out;
+	pump_until(&st, &st.naccepted, 1, 2000);
+	CHECK(st.naccepted == 1);
+	if (st.naccepted != 1)
+		goto out;
+
+	ldco_socket_t *a = st.accepted[0];
+
+	for (int i = 0; i < 1000 && ret == 0; i++)
+		ret = ldco_socket_send(dco, a, data, sizeof(data), NULL, 0);
+	CHECK(ret == -ENOBUFS);
+	pump_until(&st, &st.nclosed, 1, 100);
+	CHECK(st.nclosed == 0);
+	CHECK(ldco_socket_send(dco, a, CTRL1, sizeof(CTRL1), NULL, 0) == 0);
+
+	ret = 0;
+	for (int i = 0; i < 1000 && ret == 0; i++)
+		ret = ldco_socket_send(dco, a, ctrl, sizeof(ctrl), NULL, 0);
+	CHECK(ret == -ENOBUFS);
+	pump_until(&st, &st.nclosed, 1, 2000);
+	CHECK(st.nclosed == 1 && st.closed[0].err == -ENOBUFS);
+out:
+	if (fd >= 0)
+		close(fd);
+	ldco_free(dco);
+}
+
+/* Out of descriptors, a pending connection is refused rather than left to
+ * keep the listener readable. */
+static void test_tcp_no_fds(void)
+{
+	struct state st;
+	ldco_context_t *dco = new_ctx(&st);
+	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	struct rlimit old, low;
+	int dups[256], ndups = 0, fd = -1;
+
+	CHECK(l != NULL);
+	if (!l)
+		goto out;
+	fd = raw_connect(l);
+	CHECK(fd >= 0);
+	if (fd < 0)
+		goto out;
+
+	getrlimit(RLIMIT_NOFILE, &old);
+	low = old;
+	low.rlim_cur = 256;
+	CHECK(setrlimit(RLIMIT_NOFILE, &low) == 0);
+	while (ndups < 256 && (dups[ndups] = dup(fd)) >= 0)
+		ndups++;
+	CHECK(ndups < 256 && errno == EMFILE);
+
+	struct pollfd pfd = { .fd = ldco_get_fd(dco), .events = POLLIN };
+
+	CHECK(poll(&pfd, 1, 2000) == 1);
+	ldco_process_events(dco);
+	CHECK(poll(&pfd, 1, 0) == 0); /* no longer readable */
+	CHECK(st.naccepted == 0);
+
+	while (ndups)
+		close(dups[--ndups]);
+	setrlimit(RLIMIT_NOFILE, &old);
+
+	char c;
+
+	pfd.fd = fd;
+	CHECK(poll(&pfd, 1, 2000) == 1 && read(fd, &c, 1) <= 0);
+out:
+	if (fd >= 0)
+		close(fd);
+	ldco_free(dco);
+}
+
+/* A connection that ends is reported once, with why: closed by the other end
+ * (0) or broken framing (-EBADMSG).  Sends on it then fail and it can be
+ * closed. */
+static void test_tcp_closed(void)
+{
+	struct state st;
+	ldco_context_t *dco = new_ctx(&st);
+	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	int fd1 = -1, fd2 = -1;
+
+	CHECK(l != NULL);
+	if (!l)
+		goto out;
+	fd1 = raw_connect(l);
+	fd2 = raw_connect(l);
+	CHECK(fd1 >= 0 && fd2 >= 0);
+	if (fd1 < 0 || fd2 < 0)
+		goto out;
+	pump_until(&st, &st.naccepted, 2, 2000);
+	CHECK(st.naccepted == 2);
+	if (st.naccepted != 2)
+		goto out;
+
+	ldco_socket_t *a1 = st.accepted[0], *a2 = st.accepted[1];
+
+	if (st.accepted_port[0] != fd_port(fd1)) {
+		a1 = st.accepted[1];
+		a2 = st.accepted[0];
+	}
+
+	close(fd1);
+	fd1 = -1;
+	pump_until(&st, &st.nclosed, 1, 2000);
+	CHECK(st.nclosed == 1);
+	CHECK(st.closed[0].sock == a1 && st.closed[0].err == 0);
+
+	static const uint8_t bad[] = { 0, 0 }; /* a zero-length packet */
+
+	CHECK(raw_write(fd2, bad, sizeof(bad)));
+	pump_until(&st, &st.nclosed, 2, 2000);
+	CHECK(st.nclosed == 2);
+	CHECK(st.closed[1].sock == a2 && st.closed[1].err == -EBADMSG);
+
+	pump_until(&st, &st.nclosed, 3, 200); /* reported once */
+	CHECK(st.nclosed == 2);
+	CHECK(ldco_socket_send(dco, a1, CTRL1, sizeof(CTRL1), NULL, 0) ==
+	      -ENOTCONN);
+	CHECK(ldco_socket_close(dco, a1) == 0);
+	CHECK(ldco_socket_close(dco, a2) == 0);
+	CHECK(ldco_socket_close(dco, a1) == -EBADF);
+out:
+	if (fd1 >= 0)
+		close(fd1);
+	if (fd2 >= 0)
+		close(fd2);
+	ldco_free(dco);
+}
+
+/* A connect that fails is reported through socket_closed. */
+static void test_tcp_refused(void)
+{
+	struct state st;
+	ldco_context_t *dco = new_ctx(&st);
+	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	struct sockaddr_storage dst;
+
+	CHECK(l != NULL);
+	if (!l)
+		goto out;
+
+	/* a port nothing listens on: the listener's, once it is closed */
+	socklen_t dl = loopback(ldco_socket_family(l), bound_port(l), &dst);
+
+	CHECK(ldco_socket_close(dco, l) == 0);
+
+	ldco_socket_t *c = ldco_tcp_connect(dco, (struct sockaddr *)&dst, dl);
+
+	if (!c) {
+		CHECK(errno == ECONNREFUSED); /* failed at once: fine too */
+		goto out;
+	}
+	CHECK(ldco_socket_send(dco, c, CTRL1, sizeof(CTRL1), NULL, 0) == 0);
+	pump_until(&st, &st.nclosed, 1, 2000);
+	CHECK(st.nclosed == 1);
+	CHECK(st.closed[0].sock == c && st.closed[0].err == -ECONNREFUSED);
+	CHECK(ldco_socket_close(dco, c) == 0);
+out:
+	ldco_free(dco);
+}
+
+/* A connection the application refuses is closed: the client sees it end.
+ * A peer on a connection takes no remote address, and one connection carries
+ * one peer; a listener carries none. */
+static void test_tcp_peer(void)
+{
+	struct state st;
+	ldco_context_t *dco = new_ctx(&st);
+	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	struct sockaddr_storage dst;
+	int fd = -1;
+
+	CHECK(l != NULL);
+	if (!l)
+		goto out;
+
+	st.refuse = true;
+	fd = raw_connect(l);
+	CHECK(fd >= 0);
+	if (fd >= 0) {
+		uint8_t got[8];
+
+		CHECK(raw_read_pkt(&st, fd, got, sizeof(got)) == -1);
+		close(fd);
+	}
+	st.refuse = false;
+
+	fd = raw_connect(l);
+	CHECK(fd >= 0);
+	pump_until(&st, &st.naccepted, 1, 2000);
+	CHECK(st.naccepted == 1);
+	if (st.naccepted != 1)
+		goto out;
+
+	ldco_socket_t *a = st.accepted[0];
+	loopback(ldco_socket_family(l), 1194, &dst);
+	CHECK(ldco_new_peer_sock(dco, 1, 1, 1, l, NULL, NULL, NULL, NULL) ==
+	      -EINVAL);
+	CHECK(ldco_new_peer_sock(dco, 1, 1, 1, a, NULL, (struct sockaddr *)&dst,
+				 NULL, NULL) == -EINVAL);
+	CHECK(ldco_new_peer_sock(dco, 1, 1, 1, a, NULL, NULL, NULL, NULL) == 0);
+	CHECK(ldco_new_peer_sock(dco, 2, 2, 2, a, NULL, NULL, NULL, NULL) ==
+	      -EBUSY);
+	CHECK(ldco_socket_close(dco, a) == -EBUSY);
+	CHECK(ldco_del_peer(dco, 1) == 0);
+	CHECK(ldco_socket_close(dco, a) == 0);
+out:
+	if (fd >= 0)
+		close(fd);
+	ldco_free(dco);
+}
+
 int main(void)
 {
 	/* the userspace backend without a tun device: no privileges needed */
@@ -529,6 +1065,14 @@ int main(void)
 		{ "other_context", test_other_context },
 		{ "nested_events", test_nested_events },
 		{ "free_closes", test_free_closes },
+		{ "tcp_control", test_tcp_control },
+		{ "tcp_framing", test_tcp_framing },
+		{ "tcp_budget", test_tcp_budget },
+		{ "tcp_full_queue", test_tcp_full_queue },
+		{ "tcp_no_fds", test_tcp_no_fds },
+		{ "tcp_closed", test_tcp_closed },
+		{ "tcp_refused", test_tcp_refused },
+		{ "tcp_peer", test_tcp_peer },
 	};
 
 	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
