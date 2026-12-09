@@ -112,7 +112,7 @@ struct udco_peer {
 	uint32_t tx_id; /* stamped on TX */
 	uint32_t rx_id; /* matched on RX (per socket) */
 	int sockfd;
-	struct ldco_socket *sock; /* the owned socket sockfd belongs to, or NULL */
+	struct ldco_socket *sock; /* the owned socket sockfd belongs to */
 	bool is_tcp; /* TCP stream peer: TX via its send queue, not sendto() */
 	struct sockaddr_storage remote;
 	socklen_t remote_len;
@@ -1017,12 +1017,13 @@ int udco_process_events(struct ldco_context *dco)
 /* ------------------------------------------------------------------ */
 
 int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
-		  uint32_t rx_id, int socket_fd, struct ldco_socket *sock,
+		  uint32_t rx_id, struct ldco_socket *sock,
 		  const struct sockaddr *remote,
 		  const struct in_addr *vpn_ipv4, const struct in6_addr *vpn_ipv6)
 {
 	struct udco *u = dco->udco;
 	struct udco_peer *p = NULL;
+	int socket_fd = sock->fd;
 
 	if (peer_by_id(u, peer_id))
 		return -EEXIST;
@@ -1041,21 +1042,11 @@ int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 	if (!p)
 		return -ENOSPC;
 
-	/* Infer the transport from the socket type, as the kernel does.  A
-	 * TCP peer is sent through its owned connection's send queue and
-	 * needs no remote address; a UDP peer is sent with sendto() and
-	 * must have one.
+	/* A TCP peer is sent through its connection's send queue and needs
+	 * no remote address; a UDP peer is sent with sendto() and must have
+	 * one (ldco_new_peer() checked both).
 	 */
-	int sotype = 0;
-	socklen_t stlen = sizeof(sotype);
-	bool is_tcp = getsockopt(socket_fd, SOL_SOCKET, SO_TYPE, &sotype,
-				 &stlen) == 0 &&
-		      sotype == SOCK_STREAM;
-
-	if (is_tcp && !sock)
-		return -EINVAL; /* TCP peer with no way to send */
-	if (!is_tcp && !remote)
-		return -EINVAL;
+	bool is_tcp = sock->kind == LDCO_SOCK_TCP;
 
 	memset(p, 0, sizeof(*p));
 	p->peer_id = peer_id;

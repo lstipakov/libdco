@@ -944,16 +944,15 @@ int ldco_process_events(ldco_context_t *dco)
 /* ------------------------------------------------------------------ */
 
 int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
-			  uint32_t tx_id, uint32_t rx_id, int socket_fd,
-			  struct ldco_socket *s,
+			  uint32_t tx_id, uint32_t rx_id, struct ldco_socket *s,
 			  const struct sockaddr *local,
 			  const struct sockaddr *remote,
 			  const struct in_addr *vpn_ipv4,
 			  const struct in6_addr *vpn_ipv6)
 {
 	if (dco->udco)
-		return udco_new_peer(dco, peer_id, tx_id, rx_id, socket_fd,
-				     s, remote, vpn_ipv4, vpn_ipv6);
+		return udco_new_peer(dco, peer_id, tx_id, rx_id, s, remote,
+				     vpn_ipv4, vpn_ipv6);
 
 	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_PEER_NEW);
 
@@ -976,7 +975,7 @@ int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
 		goto err;
 	if (rx_id != peer_id && nla_put_u32(msg, OVPN_A_PEER_RX_ID, rx_id) < 0)
 		goto err;
-	if (nla_put_u32(msg, OVPN_A_PEER_SOCKET, (uint32_t)socket_fd) < 0)
+	if (nla_put_u32(msg, OVPN_A_PEER_SOCKET, (uint32_t)s->fd) < 0)
 		goto err;
 
 	if (remote) {

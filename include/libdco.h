@@ -294,7 +294,7 @@ int ldco_process_events(ldco_context_t *dco);
  * drains them in ldco_process_events(), handles data packets itself and
  * hands control packets to the control_rx callback.  The consumer sends its
  * control packets with ldco_socket_send() and registers each peer on its
- * socket with ldco_new_peer_sock().
+ * socket with ldco_new_peer().
  *
  * This keeps the transport behind the library's API, so a backend whose
  * data plane owns the sockets itself can be used without changing the
@@ -351,8 +351,8 @@ ldco_socket_t *ldco_tcp_connect(ldco_context_t *dco, const struct sockaddr *dst,
 /**
  * ldco_socket_close - close an owned socket
  *
- * Refused while a peer created on it with ldco_new_peer_sock() remains:
- * delete those peers first (ldco_del_peer()), or wait for their peer_del.  A TCP
+ * Refused while a peer created on it with ldco_new_peer() remains: delete
+ * those peers first (ldco_del_peer()), or wait for their peer_del.  A TCP
  * connection's unsent packets are dropped.  Safe from within any callback,
  * including control_rx for this socket.  ldco_free() closes the sockets
  * that are still open, peers or not.
@@ -404,7 +404,7 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *sock,
 /* ------------------------------------------------------------------ */
 
 /**
- * ldco_new_peer - register a new peer with the kernel
+ * ldco_new_peer - register a new peer on an owned socket
  *
  * @peer_id    caller-assigned identifier; must be unique per interface
  *             (the netlink handle reported in events and used by the
@@ -418,49 +418,30 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *sock,
  *             Pass the same value as @peer_id for the default symmetric
  *             behaviour (the attribute is then omitted, as for @tx_id).
  *             Unlike @peer_id it need not be unique: peers may share an
- *             rx_id as long as each is attached to its own socket — the
- *             kernel then disambiguates them by the receiving socket.
- *             This is how several remote servers that independently
- *             chose (and stamp) the same peer-id can coexist on one
- *             MP interface.  Range 0..16777215 (24-bit).
- * @socket_fd  the UDP or TCP socket file descriptor for this peer.  The
- *             transport is inferred from its type (SOCK_STREAM = TCP); a
- *             connected TCP socket needs no remote address.  On the
- *             userspace backend a TCP peer needs an owned connection
- *             (ldco_new_peer_sock()).
- * @local      local endpoint address (may be NULL for TCP)
- * @remote     remote endpoint address (NULL for TCP; the kernel rejects a
- *             remote address on a TCP socket, and udco does not need one)
+ *             rx_id as long as each is on its own socket — the data
+ *             plane then tells them apart by the receiving socket.  This
+ *             is how several remote servers that independently chose
+ *             (and stamp) the same peer-id can coexist on one MP
+ *             interface.  Range 0..16777215 (24-bit).
+ * @sock       the peer's socket: a UDP socket, or a TCP connection (one
+ *             peer per connection).  While the peer exists, @sock cannot
+ *             be closed (see ldco_socket_close()).
+ * @local      local endpoint address (may be NULL)
+ * @remote     remote endpoint address: required on a UDP socket, NULL on
+ *             a TCP connection (the kernel rejects one there)
  * @vpn_ipv4   peer's inner VPN IPv4 address (may be NULL)
  * @vpn_ipv6   peer's inner VPN IPv6 address (may be NULL)
- *
- * @return  0 on success, negative errno on failure
- */
-int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
-		 uint32_t rx_id, int socket_fd, const struct sockaddr *local,
-		 const struct sockaddr *remote, const struct in_addr *vpn_ipv4,
-		 const struct in6_addr *vpn_ipv6);
-
-/**
- * ldco_new_peer_sock - register a new peer on an owned socket
- *
- * As ldco_new_peer(), for a peer reached through @sock: a UDP socket
- * (@remote required) or a TCP connection (@remote NULL; one peer per
- * connection).  Peers that share an @rx_id must use different sockets.
- * While the peer exists, @sock cannot be closed (see
- * ldco_socket_close()).
  *
  * @return  0 on success, negative errno on failure (-EINVAL for a socket
  *          of another context, a listener, or a missing or extra @remote;
  *          on a TCP connection, -ENOTCONN when it is not up or is gone,
  *          -EBUSY when it already carries a peer)
  */
-int ldco_new_peer_sock(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
-		       uint32_t rx_id, ldco_socket_t *sock,
-		       const struct sockaddr *local,
-		       const struct sockaddr *remote,
-		       const struct in_addr *vpn_ipv4,
-		       const struct in6_addr *vpn_ipv6);
+int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
+		  uint32_t rx_id, ldco_socket_t *sock,
+		  const struct sockaddr *local, const struct sockaddr *remote,
+		  const struct in_addr *vpn_ipv4,
+		  const struct in6_addr *vpn_ipv6);
 
 /**
  * ldco_set_peer - configure keepalive parameters for a peer

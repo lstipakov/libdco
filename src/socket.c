@@ -135,7 +135,7 @@ void ldco_events_free(struct ldco_context *dco)
  * socket closed under a live peer would have that peer's packets leave from
  * whatever socket reuses the number.  ldco_socket_close() therefore refuses
  * while a peer remains, which needs to know each peer's socket: recorded
- * here at ldco_new_peer_sock(), dropped when the peer goes, whichever way
+ * here at ldco_new_peer(), dropped when the peer goes, whichever way
  * (ldco_del_peer(), or the backend's peer_del).
  */
 static int peer_sock_add(struct ldco_context *dco, uint32_t peer_id,
@@ -859,20 +859,10 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *s, const uint8_t *pkt,
 }
 
 int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
-		  uint32_t rx_id, int socket_fd, const struct sockaddr *local,
-		  const struct sockaddr *remote, const struct in_addr *vpn_ipv4,
+		  uint32_t rx_id, ldco_socket_t *s,
+		  const struct sockaddr *local, const struct sockaddr *remote,
+		  const struct in_addr *vpn_ipv4,
 		  const struct in6_addr *vpn_ipv6)
-{
-	return ldco_backend_new_peer(dco, peer_id, tx_id, rx_id, socket_fd,
-				     NULL, local, remote, vpn_ipv4, vpn_ipv6);
-}
-
-int ldco_new_peer_sock(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
-		       uint32_t rx_id, ldco_socket_t *s,
-		       const struct sockaddr *local,
-		       const struct sockaddr *remote,
-		       const struct in_addr *vpn_ipv4,
-		       const struct in6_addr *vpn_ipv6)
 {
 	int ret = sock_check(dco, s);
 
@@ -895,8 +885,8 @@ int ldco_new_peer_sock(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		return -EINVAL;
 	}
 
-	ret = ldco_backend_new_peer(dco, peer_id, tx_id, rx_id, s->fd, s,
-				    local, remote, vpn_ipv4, vpn_ipv6);
+	ret = ldco_backend_new_peer(dco, peer_id, tx_id, rx_id, s, local,
+				    remote, vpn_ipv4, vpn_ipv6);
 	if (ret < 0)
 		return ret;
 	ret = peer_sock_add(dco, peer_id, s);

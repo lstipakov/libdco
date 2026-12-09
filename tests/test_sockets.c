@@ -444,11 +444,11 @@ static void test_closed_handles(void)
 			       (struct sockaddr *)&dst, dl) == -EBADF);
 	CHECK(ldco_socket_send(dco, NULL, CTRL1, sizeof(CTRL1),
 			       (struct sockaddr *)&dst, dl) == -EBADF);
-	CHECK(ldco_new_peer_sock(dco, 1, 1, 1, a, NULL,
-				 (struct sockaddr *)&dst, NULL, NULL) ==
+	CHECK(ldco_new_peer(dco, 1, 1, 1, a, NULL,
+			    (struct sockaddr *)&dst, NULL, NULL) ==
 	      -EBADF);
-	CHECK(ldco_new_peer_sock(dco, 1, 1, 1, NULL, NULL,
-				 (struct sockaddr *)&dst, NULL, NULL) ==
+	CHECK(ldco_new_peer(dco, 1, 1, 1, NULL, NULL,
+			    (struct sockaddr *)&dst, NULL, NULL) ==
 	      -EBADF);
 out:
 	ldco_free(dco);
@@ -470,10 +470,10 @@ static void test_close_with_peer(void)
 		goto out;
 	loopback(ldco_socket_family(a), bound_port(b), &dst);
 
-	CHECK(ldco_new_peer_sock(dco, 1, 1, 1, a, NULL,
-				 (struct sockaddr *)&dst, NULL, NULL) == 0);
-	CHECK(ldco_new_peer_sock(dco, 2, 2, 2, a, NULL,
-				 (struct sockaddr *)&dst, NULL, NULL) == 0);
+	CHECK(ldco_new_peer(dco, 1, 1, 1, a, NULL,
+			    (struct sockaddr *)&dst, NULL, NULL) == 0);
+	CHECK(ldco_new_peer(dco, 2, 2, 2, a, NULL,
+			    (struct sockaddr *)&dst, NULL, NULL) == 0);
 	CHECK(ldco_socket_close(dco, a) == -EBUSY);
 	CHECK(fd_open(st.fds[0]));
 	CHECK(ldco_socket_close(dco, b) == 0); /* no peers: fine */
@@ -504,8 +504,8 @@ static void test_other_context(void)
 
 	CHECK(ldco_socket_send(other, a, CTRL1, sizeof(CTRL1),
 			       (struct sockaddr *)&dst, dl) == -EINVAL);
-	CHECK(ldco_new_peer_sock(other, 1, 1, 1, a, NULL,
-				 (struct sockaddr *)&dst, NULL, NULL) ==
+	CHECK(ldco_new_peer(other, 1, 1, 1, a, NULL,
+			    (struct sockaddr *)&dst, NULL, NULL) ==
 	      -EINVAL);
 	CHECK(ldco_socket_close(other, a) == -EINVAL);
 	CHECK(fd_open(st.fds[0]));
@@ -1030,12 +1030,12 @@ static void test_tcp_peer(void)
 
 	ldco_socket_t *a = st.accepted[0];
 	loopback(ldco_socket_family(l), 1194, &dst);
-	CHECK(ldco_new_peer_sock(dco, 1, 1, 1, l, NULL, NULL, NULL, NULL) ==
+	CHECK(ldco_new_peer(dco, 1, 1, 1, l, NULL, NULL, NULL, NULL) ==
 	      -EINVAL);
-	CHECK(ldco_new_peer_sock(dco, 1, 1, 1, a, NULL, (struct sockaddr *)&dst,
-				 NULL, NULL) == -EINVAL);
-	CHECK(ldco_new_peer_sock(dco, 1, 1, 1, a, NULL, NULL, NULL, NULL) == 0);
-	CHECK(ldco_new_peer_sock(dco, 2, 2, 2, a, NULL, NULL, NULL, NULL) ==
+	CHECK(ldco_new_peer(dco, 1, 1, 1, a, NULL, (struct sockaddr *)&dst,
+			    NULL, NULL) == -EINVAL);
+	CHECK(ldco_new_peer(dco, 1, 1, 1, a, NULL, NULL, NULL, NULL) == 0);
+	CHECK(ldco_new_peer(dco, 2, 2, 2, a, NULL, NULL, NULL, NULL) ==
 	      -EBUSY);
 	CHECK(ldco_socket_close(dco, a) == -EBUSY);
 	CHECK(ldco_del_peer(dco, 1) == 0);
