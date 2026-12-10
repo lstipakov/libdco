@@ -840,6 +840,11 @@ int ldco_socket_close(ldco_context_t *dco, ldco_socket_t *s)
 	return 0;
 }
 
+ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco)
+{
+	return ldco_get_fd(dco);
+}
+
 int ldco_socket_family(const ldco_socket_t *s)
 {
 	return s ? s->family : AF_UNSPEC;

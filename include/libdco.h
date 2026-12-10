@@ -258,6 +258,30 @@ void ldco_free(ldco_context_t *dco);
 /* ------------------------------------------------------------------ */
 
 /**
+ * What an event loop waits on for library events: a file descriptor that
+ * becomes readable on Linux, an event HANDLE that becomes signaled on
+ * Windows.
+ */
+#ifdef _WIN32
+typedef void *ldco_wait_handle_t; /* HANDLE */
+#else
+typedef int ldco_wait_handle_t;
+#endif
+
+/**
+ * ldco_get_wait_handle - return what to wait on for library events
+ *
+ * On Linux, the fd ldco_get_fd() returns.  On Windows, a manual-reset event
+ * HANDLE for WaitForMultipleObjects() or MsgWaitForMultipleObjects(); the
+ * library resets it in ldco_process_events().  Either way, call
+ * ldco_process_events() when it fires.  It covers the backend's own events
+ * and every socket opened with ldco_udp_open().
+ *
+ * @return  the fd or HANDLE; -1 (Linux) or NULL (Windows) on error
+ */
+ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco);
+
+/**
  * ldco_get_fd - return the file descriptor to poll for library events
  *
  * Add the returned fd to an event loop (epoll, poll, select, …) and
