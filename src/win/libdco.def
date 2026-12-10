@@ -1,0 +1,34 @@
+; SPDX-License-Identifier: MPL-2.0
+; Copyright (C) 2026 Clavenza Srl
+;
+; Exports of libdco.dll on Windows: every function in include/libdco.h.
+; Keep in step with the header (tests/test_win.c links against the DLL).
+EXPORTS
+	ldco_del_key
+	ldco_del_peer
+	ldco_free
+	ldco_get_all_peer_stats
+	ldco_get_fd
+	ldco_get_peer_stats
+	ldco_get_version
+	ldco_get_wait_handle
+	ldco_is_available
+	ldco_is_userspace
+	ldco_new
+	ldco_new_key
+	ldco_new_peer
+	ldco_peer_set_snat
+	ldco_process_events
+	ldco_route_add
+	ldco_set_peer
+	ldco_socket_close
+	ldco_socket_family
+	ldco_socket_local
+	ldco_socket_send
+	ldco_swap_keys
+	ldco_tcp_connect
+	ldco_tcp_listen
+	ldco_udp_open
+	ldco_userspace_attach_tun_fd
+	ldco_userspace_defer_tun
+	ldco_userspace_set_tun_fd
