@@ -283,6 +283,30 @@ int ldco_userspace_attach_tun_fd(int fd);
 ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 		       const struct ldco_callbacks *cbs, void *user_data);
 
+#ifdef _WIN32
+/**
+ * ldco_new_handle - initialise the library on an adapter opened elsewhere
+ *
+ * Windows only.  As ldco_new(), but on @dev, an ovpn-dco device that
+ * another process opened (GENERIC_READ | GENERIC_WRITE,
+ * FILE_FLAG_OVERLAPPED) and let this one inherit: a privileged service
+ * opens the device, and a process without privileges drives it, since the
+ * rights come with the handle.  libdco takes ownership of @dev and closes
+ * it in ldco_free(), also when this call fails.  libdco sets the device's
+ * mode: the process that opened it must not.
+ *
+ * libdco does not learn which adapter @dev is: ldco_get_ifname() returns
+ * "" and ldco_get_ifindex() 0.  The process that opened it knows.
+ *
+ * @return  allocated handle on success; NULL on failure with errno set:
+ *          EINVAL if @dev is not an overlapped ovpn-dco device handle,
+ *          EALREADY if its mode is already set
+ */
+ldco_context_t *ldco_new_handle(void *dev, ldco_mode_t mode,
+				const struct ldco_callbacks *cbs,
+				void *user_data);
+#endif
+
 /**
  * ldco_free - destroy the ovpn interface and release all resources
  *

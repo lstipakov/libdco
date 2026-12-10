@@ -17,6 +17,7 @@ EXPORTS
 	ldco_is_available
 	ldco_is_userspace
 	ldco_new
+	ldco_new_handle
 	ldco_new_key
 	ldco_new_peer
 	ldco_peer_set_snat

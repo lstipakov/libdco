@@ -5,7 +5,7 @@
  * two owned UDP sockets and sends a control packet from one to the other
  * over loopback: it must come back through the wait handle, as control_rx
  * on the second socket, with its payload and source port.  Then peers,
- * keys, stats, and a peer the driver expires.
+ * keys, stats, a peer the driver expires, and inherited handles.
  *
  * Exit 77 (skipped) without the driver or without the multisocket ioctls.
  *
@@ -330,6 +330,34 @@ int main(void)
 	       n);
 
 	ldco_free(dco);
+
+	/* A handle opened elsewhere: refused unless overlapped and ovpn-dco */
+	const DWORD access = GENERIC_READ | GENERIC_WRITE;
+	HANDLE d = CreateFileA("\\\\.\\ovpn-dco", access, 0, NULL, OPEN_EXISTING,
+			       FILE_ATTRIBUTE_SYSTEM, NULL);
+
+	if (d == INVALID_HANDLE_VALUE) {
+		printf("skip: \\\\.\\ovpn-dco is in use\n");
+	} else {
+		CHECK(!ldco_new_handle(d, LDCO_MODE_MP, NULL, NULL));
+		CHECK(errno == EINVAL);
+		/* Closed by libdco, so the exclusive device opens again */
+		d = CreateFileA("\\\\.\\ovpn-dco", access, 0, NULL,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, NULL);
+		CHECK(d != INVALID_HANDLE_VALUE);
+		dco = ldco_new_handle(d, LDCO_MODE_MP, NULL, NULL);
+		CHECK(dco != NULL);
+		CHECK(ldco_get_ifname(dco)[0] == '\0');
+		CHECK(ldco_udp_open(dco, 0, 0) != NULL);
+		ldco_free(dco);
+	}
+	d = CreateFileA("NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+			OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+	CHECK(d != INVALID_HANDLE_VALUE);
+	CHECK(!ldco_new_handle(d, LDCO_MODE_MP, NULL, NULL) && errno == EINVAL);
+	printf("ok: inherited handles\n");
+
 	printf("PASS\n");
 	return 0;
 }
