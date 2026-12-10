@@ -5,9 +5,10 @@
 > Its API and behaviour may change without notice.
 
 libdco is a C library for OpenVPN-compatible data channel offload (DCO). One
-API drives the data plane either in the Linux `ovpn` kernel module or, where
-the module is not available, in a portable userspace engine ("udco") that is
-wire-compatible with it.
+API drives the data plane in the Linux `ovpn` kernel module, in the
+[ovpn-dco-win](https://github.com/OpenVPN/ovpn-dco-win) driver on Windows, or,
+where neither is available, in a portable userspace engine ("udco") that is
+wire-compatible with them.
 
 libdco handles the data channel only: interfaces, peers, keys and traffic. The
 control channel (TLS handshake, key derivation, renegotiation) belongs to the
@@ -23,9 +24,13 @@ consumer.
   keepalive and peer expiry, inner-IP routing and source checks, byte-for-byte
   compatible with the kernel module. Runs over a tun device it creates, or over
   a tun fd supplied by the embedder (e.g. Android's `VpnService`).
+- **Windows backend**: drives ovpn-dco-win in multi-peer mode, with several
+  UDP sockets per adapter. It opens a free ovpn-dco adapter, or the one named
+  by friendly name or GUID.
 - Point-to-point and multi-peer modes, asymmetric peer-ids, UDP and TCP
   transports, IPv4 and IPv6.
-- Event-driven API that plugs into any `poll`/`epoll` loop.
+- Event-driven API that plugs into any `poll`/`epoll` loop, or a
+  `WaitForMultipleObjects` loop on Windows.
 
 ## Building
 
@@ -44,11 +49,41 @@ Platforms without libnl or the kernel module (Android) can build udco alone:
 compile `src/udco.c`, `src/socket.c` and `src/dco_userspace_only.c` with
 `-DLIBDCO_USERSPACE_ONLY`.
 
+On Windows the same meson build drives
+[ovpn-dco-win](https://github.com/OpenVPN/ovpn-dco-win) instead and needs no
+other dependency. It uses the driver's multisocket ioctls
+(`OVPN_IOCTL_MP_START_VPN_V3`, `OVPN_IOCTL_MP_NEW_PEER_V3`), which are not in
+a released driver yet. `src/win/ovpn-dco.h` is a copy of the driver's uapi
+header (MIT, see `src/win/COPYRIGHT.MIT`). Windows builds use MSVC only:
+run meson from a Developer Command Prompt, or pass `--vsenv`.
+
 ## Choosing a backend
 
 The kernel backend is the default. Setting `LIBDCO_BACKEND=userspace` in the
 environment makes `ldco_new()` start udco instead; `ldco_is_userspace()`
 reports which one is active.
+
+On Windows the backend is always ovpn-dco-win. It runs the adapter in
+multi-peer mode, so a client is a multi-peer interface with one peer that
+reaches its networks through `ldco_route_add()` (a driver iroute). Peers live
+on owned UDP sockets only; TCP is not supported yet. A peer's rx peer-id and remote address belong to
+its socket, so two servers that push the same peer-id can both be pulled,
+each over a socket of its own. `include/libdco.h` lists what else differs.
+
+`ldco_new()` does not create a Windows adapter: it opens an existing ovpn-dco
+adapter, the one its `ifname` names (friendly name or GUID) or, given NULL,
+the first one no other process holds. It fails with `EBUSY` when the adapters
+are all in use and `ENODEV` when there are none. `ldco_get_ifname()` and
+`ldco_get_ifindex()` report the adapter opened, on every backend.
+`ldco_new_handle()` drives a device handle another process opened and passed
+down, such as a privileged service; libdco cannot name that adapter.
+
+## Event loop
+
+`ldco_get_wait_handle()` returns what to wait on: the fd that `ldco_get_fd()`
+returns on Linux, a manual-reset event HANDLE on Windows. Call
+`ldco_process_events()` when it fires. Only control packets reach the
+application, so this path carries little traffic on either platform.
 
 ## Transport sockets
 
@@ -106,7 +141,7 @@ ldco_new_key(dco, peer_id, key_id, LDCO_KEY_SLOT_PRIMARY,
 	     dec_key, 32, dec_nonce_tail);
 ldco_set_peer(dco, peer_id, 10, 60, 0);   /* keepalive 10s, timeout 60s */
 
-/* in the event loop: when ldco_get_fd(dco) is readable */
+/* in the event loop: when ldco_get_wait_handle(dco) fires */
 ldco_process_events(dco);
 
 ldco_free(dco);
@@ -125,6 +160,12 @@ test on both backends.
 `meson test -C build` runs libdco's own unit tests. They cover the owned
 transport sockets (`tests/test_sockets.c`) on the userspace backend without a
 tun device, so they need no privileges.
+
+On Windows, `tests/test_win.c` runs against the installed ovpn-dco-win
+driver: it opens adapters by name, busy and missing, loops a control packet
+between two owned sockets, adds and deletes peers, and checks the socket
+limits. It is skipped without the driver, and stops after the device checks
+on a driver without the multisocket ioctls.
 
 ## License
 
