@@ -9,6 +9,8 @@ EXPORTS
 	ldco_free
 	ldco_get_all_peer_stats
 	ldco_get_fd
+	ldco_get_ifindex
+	ldco_get_ifname
 	ldco_get_peer_stats
 	ldco_get_version
 	ldco_get_wait_handle

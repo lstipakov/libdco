@@ -24,17 +24,25 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winioctl.h>
+#include <initguid.h> /* define, not declare, the two GUIDs below */
+#include <devguid.h> /* GUID_DEVCLASS_NET */
+#include <ndisguid.h> /* GUID_DEVINTERFACE_NET */
+#include <setupapi.h>
+#include <cfgmgr32.h>
+#include <iphlpapi.h>
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "win/ovpn-dco.h"
 #include "libdco.h"
 
-#define DCO_DEVICE	   "\\\\.\\ovpn-dco"
+/* The reference string of each adapter's own device interface */
+#define DCO_INTERFACE_REF  L"ovpn-dco"
 #define DCO_VERSION_DEVICE "\\\\.\\ovpn-dco-ver"
 
 /* What the driver queues for a read: bufferpool.h's rx packet buffer */
@@ -69,6 +77,8 @@ struct dco_op {
 struct ldco_context {
 	HANDLE dev;
 	HANDLE ev; /* signaled by the read and the notify ioctl */
+	char ifname[3 * NDIS_IF_MAX_STRING_SIZE + 1]; /* friendly name, UTF-8 */
+	NET_IFINDEX ifindex;
 	struct ldco_callbacks cbs;
 	void *user_data;
 
@@ -374,6 +384,204 @@ static void dispatch_notify(struct ldco_context *dco)
 }
 
 /* ------------------------------------------------------------------ */
+/* Adapters                                                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Each ovpn-dco-win adapter registers its own GUID_DEVINTERFACE_NET
+ * interface, with the reference string "ovpn-dco", and its device is
+ * exclusive: one handle at a time.  ldco_new() opens an adapter through
+ * that interface.  The global \\.\ovpn-dco link names only one adapter,
+ * so it fails as soon as that one is in use, while others are free.
+ */
+
+/* The path of the "ovpn-dco" interface of device @instid, malloc()ed */
+static WCHAR *adapter_path(const WCHAR *instid)
+{
+	WCHAR *list = NULL, *path = NULL;
+	CONFIGRET cr;
+	ULONG len;
+
+	/* The list can grow between the two calls: size it again then */
+	do {
+		free(list);
+		list = NULL;
+		if (CM_Get_Device_Interface_List_SizeW(
+			    &len, (LPGUID)&GUID_DEVINTERFACE_NET,
+			    (DEVINSTID_W)instid,
+			    CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS ||
+		    len < 2)
+			return NULL;
+		list = malloc(len * sizeof(*list));
+		if (!list)
+			return NULL;
+		cr = CM_Get_Device_Interface_ListW(
+			(LPGUID)&GUID_DEVINTERFACE_NET, (DEVINSTID_W)instid, list,
+			len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+	} while (cr == CR_BUFFER_SMALL);
+	if (cr == CR_SUCCESS) {
+		/* a list of strings, ended by an empty one */
+		for (WCHAR *p = list; *p; p += wcslen(p) + 1) {
+			const WCHAR *ref = wcsrchr(p, L'\\');
+
+			if (ref && !_wcsicmp(ref + 1, DCO_INTERFACE_REF)) {
+				path = _wcsdup(p);
+				break;
+			}
+		}
+	}
+	free(list);
+	return path;
+}
+
+/* An adapter's names: its GUID (NetCfgInstanceId) and its friendly name */
+struct adapter_id {
+	WCHAR guid[40]; /* "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}", NUL, and
+			 * one more so that the stored NUL always fits */
+	NET_LUID luid;
+	WCHAR alias[NDIS_IF_MAX_STRING_SIZE + 1];
+};
+
+/* "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" to a GUID */
+static bool parse_guid(const WCHAR *s, GUID *g)
+{
+	uint8_t d[16];
+	int n = 0;
+
+	if (wcslen(s) != 38 || s[0] != L'{' || s[37] != L'}')
+		return false;
+	for (int i = 1; i < 37; i++) {
+		WCHAR c = s[i];
+		int v;
+
+		if (i == 9 || i == 14 || i == 19 || i == 24) {
+			if (c != L'-')
+				return false;
+			continue;
+		}
+		if (c >= L'0' && c <= L'9')
+			v = c - L'0';
+		else if (c >= L'a' && c <= L'f')
+			v = c - L'a' + 10;
+		else if (c >= L'A' && c <= L'F')
+			v = c - L'A' + 10;
+		else
+			return false;
+		d[n / 2] = (uint8_t)(n % 2 ? d[n / 2] | v : v << 4);
+		n++;
+	}
+	g->Data1 = (ULONG)d[0] << 24 | (ULONG)d[1] << 16 | (ULONG)d[2] << 8 |
+		   d[3];
+	g->Data2 = (USHORT)(d[4] << 8 | d[5]);
+	g->Data3 = (USHORT)(d[6] << 8 | d[7]);
+	memcpy(g->Data4, d + 8, 8);
+	return true;
+}
+
+static int adapter_id(HDEVINFO set, SP_DEVINFO_DATA *dev,
+		      struct adapter_id *a)
+{
+	DWORD type, len = sizeof(a->guid) - sizeof(WCHAR);
+	LSTATUS st;
+	GUID g;
+	HKEY k;
+
+	memset(a, 0, sizeof(*a));
+	k = SetupDiOpenDevRegKey(set, dev, DICS_FLAG_GLOBAL, 0, DIREG_DRV,
+				 KEY_QUERY_VALUE);
+	if (k == INVALID_HANDLE_VALUE)
+		return -1;
+	st = RegQueryValueExW(k, L"NetCfgInstanceId", NULL, &type,
+			      (BYTE *)a->guid, &len);
+	RegCloseKey(k);
+	if (st != ERROR_SUCCESS || type != REG_SZ)
+		return -1;
+
+	if (!parse_guid(a->guid, &g))
+		return -1;
+	if (ConvertInterfaceGuidToLuid(&g, &a->luid) != NO_ERROR ||
+	    ConvertInterfaceLuidToAlias(&a->luid, a->alias,
+					ARRAYSIZE(a->alias)) != NO_ERROR)
+		return -1;
+	return 0;
+}
+
+/*
+ * Open the adapter whose friendly name or GUID is @ifname, or with
+ * @ifname NULL the first one not in use.  Fills in dco->dev, ->ifname and
+ * ->ifindex.  -EBUSY: the adapter, or with NULL every adapter, is in use
+ * (or this process may not open it); -ENODEV: no such adapter.
+ */
+static int adapter_open(struct ldco_context *dco, const char *ifname)
+{
+	SP_DEVINFO_DATA dev = { .cbSize = sizeof(dev) };
+	WCHAR want[NDIS_IF_MAX_STRING_SIZE + 1];
+	WCHAR instid[MAX_DEVICE_ID_LEN];
+	HDEVINFO set;
+	int ret = -ENODEV;
+
+	if (ifname && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+					   ifname, -1, want, ARRAYSIZE(want)))
+		return -EINVAL;
+
+	set = SetupDiGetClassDevsW(&GUID_DEVCLASS_NET, NULL, NULL,
+				   DIGCF_PRESENT);
+	if (set == INVALID_HANDLE_VALUE)
+		return -win_err(GetLastError());
+
+	for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &dev); i++) {
+		struct adapter_id a;
+		WCHAR *path;
+		HANDLE h;
+		DWORD err;
+
+		if (!SetupDiGetDeviceInstanceIdW(set, &dev, instid,
+						 ARRAYSIZE(instid), NULL))
+			continue;
+		path = adapter_path(instid);
+		if (!path) /* not an ovpn-dco adapter */
+			continue;
+		if (adapter_id(set, &dev, &a) < 0 ||
+		    (ifname && _wcsicmp(want, a.alias) &&
+		     _wcsicmp(want, a.guid))) {
+			free(path);
+			continue;
+		}
+
+		h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED,
+				NULL);
+		err = GetLastError();
+		free(path);
+		if (h == INVALID_HANDLE_VALUE) {
+			/* the device is exclusive: in use is "access denied";
+			 * of several adapters, one in use tells most */
+			if (ret != -EBUSY)
+				ret = err == ERROR_ACCESS_DENIED ||
+						      err == ERROR_SHARING_VIOLATION ?
+					      -EBUSY :
+					      -win_err(err);
+			if (ifname)
+				break;
+			continue;
+		}
+
+		dco->dev = h;
+		if (ConvertInterfaceLuidToIndex(&a.luid, &dco->ifindex) !=
+		    NO_ERROR)
+			dco->ifindex = 0;
+		WideCharToMultiByte(CP_UTF8, 0, a.alias, -1, dco->ifname,
+				    sizeof(dco->ifname), NULL, NULL);
+		ret = 0;
+		break;
+	}
+
+	SetupDiDestroyDeviceInfoList(set);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* Lifecycle                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -384,8 +592,10 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	OVPN_SET_MODE m = { .Mode = OVPN_MODE_MP };
 	int ret;
 
-	(void)ifname; /* the default adapter, for now */
 	(void)mode; /* always multi-peer, see libdco.h */
+
+	if (ifname && !*ifname)
+		ifname = NULL;
 
 	dco = calloc(1, sizeof(*dco));
 	if (!dco) {
@@ -398,12 +608,8 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	for (int i = 0; i < OVPN_MP_MAX_SOCKETS; i++)
 		dco->socks[i].dco = dco;
 
-	dco->dev = CreateFileA(DCO_DEVICE, GENERIC_READ | GENERIC_WRITE, 0,
-			       NULL, OPEN_EXISTING,
-			       FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED,
-			       NULL);
-	if (dco->dev == INVALID_HANDLE_VALUE) {
-		ret = -win_err(GetLastError());
+	ret = adapter_open(dco, ifname);
+	if (ret < 0) {
 		free(dco);
 		errno = -ret;
 		return NULL;
@@ -467,6 +673,16 @@ int ldco_get_fd(ldco_context_t *dco)
 {
 	(void)dco;
 	return -1;
+}
+
+const char *ldco_get_ifname(ldco_context_t *dco)
+{
+	return dco ? dco->ifname : NULL;
+}
+
+unsigned int ldco_get_ifindex(ldco_context_t *dco)
+{
+	return dco ? dco->ifindex : 0;
 }
 
 static int process(struct ldco_context *dco, int *budget);

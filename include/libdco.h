@@ -193,8 +193,16 @@ typedef struct ldco_context ldco_context_t;
  * ldco_del_key() does nothing, as the driver cannot delete a key:
  * ldco_new_key() into the slot replaces it.  A peer's @rx_id and remote
  * belong to its socket: peers on different sockets may share them, and on
- * one socket a duplicate is refused (-EEXIST).  @ifname is not used yet:
- * the default ovpn-dco adapter is opened.
+ * one socket a duplicate is refused (-EEXIST).
+ *
+ * ldco_new() does not create an adapter on Windows: it opens an existing
+ * ovpn-dco adapter, each of which one process at a time can hold.
+ * @ifname names it by friendly name ("OpenVPN Data Channel Offload") or
+ * by GUID ("{...}"), and is -EBUSY if that adapter is in use.  NULL or ""
+ * takes the first free one; -EBUSY if all are in use, -ENODEV if there is
+ * none, -EINVAL if @ifname is not UTF-8.  The driver refuses a process
+ * without the rights the same way as an adapter in use, so that is -EBUSY
+ * too.  ldco_get_ifname() and ldco_get_ifindex() tell which one it got.
  */
 
 /*
@@ -264,7 +272,8 @@ int ldco_userspace_attach_tun_fd(int fd);
  * @mode, opens a generic-netlink socket and subscribes to kernel event
  * notifications.
  *
- * @ifname     interface name to create (e.g. "tun0")
+ * @ifname     interface name to create (e.g. "tun0"); on Windows, the
+ *             adapter to open, or NULL for any free one (see "Windows")
  * @mode       LDCO_MODE_P2P for client/p2p, LDCO_MODE_MP for server
  * @cbs        callback table; individual entries may be NULL
  * @user_data  opaque pointer forwarded verbatim to every callback
@@ -324,6 +333,25 @@ ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco);
  * @return  fd ≥ 0, or -1 on error (always -1 on Windows)
  */
 int ldco_get_fd(ldco_context_t *dco);
+
+/**
+ * ldco_get_ifname - return the name of the interface
+ *
+ * The name given to ldco_new() on Linux; on Windows, the friendly name of
+ * the adapter ldco_new() opened (UTF-8).  Valid until ldco_free().
+ */
+const char *ldco_get_ifname(ldco_context_t *dco);
+
+/**
+ * ldco_get_ifindex - return the interface index of the interface
+ *
+ * For the routing and address calls of the OS (rtnetlink, the IP Helper
+ * API).  The userspace backend's tun device may not exist yet
+ * (ldco_userspace_defer_tun()), and then the index is 0.
+ *
+ * @return  the index, or 0 if unknown
+ */
+unsigned int ldco_get_ifindex(ldco_context_t *dco);
 
 /**
  * ldco_process_events - read and dispatch pending events

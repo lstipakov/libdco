@@ -22,7 +22,8 @@ if is_windows
     # src/win/libdco.def lists the exports: MSVC exports nothing unmarked.
     sources  = ['src/dco_win.c']
     c_args   = ['-D_WIN32_WINNT=0x0A00', '-DWIN32_LEAN_AND_MEAN']
-    deps     = [cc.find_library('ws2_32')]
+    deps     = [cc.find_library('ws2_32'), cc.find_library('setupapi'),
+                cc.find_library('cfgmgr32'), cc.find_library('iphlpapi')]
     lib_args = {'vs_module_defs' : 'src/win/libdco.def'}
 else
     libnl      = dependency('libnl-3.0',      required : true)
