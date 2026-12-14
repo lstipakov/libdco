@@ -16,15 +16,41 @@ if is_windows
     if cc.get_id() != 'msvc'
         error('Windows builds use MSVC (run meson with --vsenv)')
     endif
-    # Windows: the ovpn-dco-win driver does the data plane, so there is no
-    # netlink and no crypto library.  src/win/ovpn-dco.h is the driver's
-    # uapi header (MIT, see src/win/COPYRIGHT.MIT).
-    # src/win/libdco.def lists the exports: MSVC exports nothing unmarked.
-    sources  = ['src/dco_win.c']
+    # Windows: two backends, each a static library whose public names are
+    # renamed after libdco.def; src/win/front.c picks one per process
+    # (LIBDCO_BACKEND).  ovpn-dco-win does the data plane in the driver;
+    # udco does it here, over the driver's packet mode, with libcrypto.
+    # src/win/ovpn-dco.h is the driver's uapi header (MIT, see
+    # src/win/COPYRIGHT.MIT).  MSVC exports only what libdco.def lists.
     c_args   = ['-D_WIN32_WINNT=0x0A00', '-DWIN32_LEAN_AND_MEAN']
     deps     = [cc.find_library('ws2_32'), cc.find_library('setupapi'),
                 cc.find_library('cfgmgr32'), cc.find_library('iphlpapi')]
-    lib_args = {'vs_module_defs' : 'src/win/libdco.def'}
+
+    dwin_args = []
+    uw_args   = ['-DLIBDCO_USERSPACE_ONLY', '-D_CRT_SECURE_NO_WARNINGS']
+    foreach l : import('fs').read('src/win/libdco.def').split('\n')
+        f = l.strip()
+        if f.startswith('ldco_')
+            dwin_args += '-D@0@=dwin_@0@'.format(f)
+            uw_args   += '-D@0@=uw_@0@'.format(f)
+        endif
+    endforeach
+
+    dwin = static_library('dco-win',
+      sources             : ['src/dco_win.c'],
+      include_directories : inc,
+      c_args              : c_args + dwin_args,
+      dependencies        : deps)
+    udco = static_library('dco-udco',
+      sources             : ['src/udco.c', 'src/socket.c',
+                             'src/dco_userspace_only.c', 'src/win/udco_tun.c'],
+      include_directories : inc,
+      c_args              : c_args + uw_args,
+      dependencies        : deps + [dependency('libcrypto')])
+
+    sources  = ['src/win/front.c']
+    lib_args = {'vs_module_defs' : 'src/win/libdco.def',
+                'link_with'      : [dwin, udco]}
 else
     libnl      = dependency('libnl-3.0',      required : true)
     libnl_genl = dependency('libnl-genl-3.0', required : true)
@@ -78,6 +104,12 @@ if is_windows
       dependencies        : deps,
       build_by_default    : false)
     test('win', test_win, timeout : 60)
+    test_udco_tun = executable('test-udco-tun',
+      sources             : ['tests/test_udco_tun.c'],
+      include_directories : inc,
+      c_args              : c_args,
+      build_by_default    : false)
+    test('udco-tun', test_udco_tun)
 else
     test_sockets = executable('test-sockets',
       sources             : ['tests/test_sockets.c'],
