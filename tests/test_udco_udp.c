@@ -140,6 +140,47 @@ int main(void)
 	for (int i = 0; i < 100; i++)
 		CHECK(expect(rxa, 1424, (uint8_t)i));
 
-	printf("udco udp: ok\n");
+	/* URO: whatever the stack coalesces comes apart again, in order */
+	struct sockaddr_in rc;
+	int rxc = udp_open(AF_INET, &rc);
+	static uint8_t rbuf[UDP_RECV_MAX];
+	int got = 0, recvs = 0;
+
+	int uro = udp_enable_uro(rxc) == 0;
+	for (int i = 0; i < 20; i++) {
+		fill(pkt, 1200, (uint8_t)(100 + i));
+		udp_batch_add(&b, tx4, AF_INET, (struct sockaddr *)&rc,
+			      sizeof(rc), pkt, 1200);
+	}
+	fill(pkt, 500, 120);
+	udp_batch_add(&b, tx4, AF_INET, (struct sockaddr *)&rc, sizeof(rc),
+		      pkt, 500);
+	udp_batch_flush(&b);
+	while (got < 21) {
+		WSAPOLLFD pfd = { .fd = os_sock(rxc), .events = POLLRDNORM };
+		struct sockaddr_storage src;
+		socklen_t sl = sizeof(src);
+		size_t seg;
+		ssize_t n;
+
+		CHECK(WSAPoll(&pfd, 1, 1000) == 1);
+		n = udp_recv(rxc, rbuf, sizeof(rbuf), (struct sockaddr *)&src,
+			     &sl, &seg);
+		CHECK(n > 0 && seg > 0);
+		CHECK(((struct sockaddr_in *)&src)->sin_port != 0);
+		recvs++;
+		for (size_t off = 0; off < (size_t)n; off += seg) {
+			size_t len = (size_t)n - off < seg ? (size_t)n - off : seg;
+			uint8_t want[1200];
+
+			fill(want, got < 20 ? 1200 : 500, (uint8_t)(100 + got));
+			CHECK(len == (got < 20 ? 1200u : 500u));
+			CHECK(memcmp(rbuf + off, want, len) == 0);
+			got++;
+		}
+	}
+
+	printf("udco udp: ok (URO %s, 21 received in %d calls)\n",
+	       uro ? "on" : "refused", recvs);
 	return 0;
 }

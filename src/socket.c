@@ -51,6 +51,8 @@
 #include <iphlpapi.h>
 #include <mswsock.h>
 
+#include "win/udco_udp.h"
+
 /* What happened on a socket, in epoll's bits */
 #define EPOLLIN 0x001
 #define EPOLLOUT 0x004
@@ -928,6 +930,7 @@ ldco_socket_t *ldco_udp_open(ldco_context_t *dco, uint16_t port, int bufsize)
 
 	WSAIoctl(os_sock(fd), SIO_UDP_CONNRESET, &off, sizeof(off), NULL, 0,
 		 &n, NULL, NULL);
+	udp_enable_uro(fd);
 #endif
 	if (sock_setup(dco, s, fd, LDCO_SOCK_UDP, family, EPOLLIN) < 0)
 		return NULL;

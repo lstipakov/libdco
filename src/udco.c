@@ -919,18 +919,19 @@ static void rx_one(struct ldco_context *dco, int socket_fd, uint8_t *pkt,
 }
 
 #ifdef _WIN32
-/* Winsock has no recvmmsg(): one datagram at a time */
+/* Winsock has no recvmmsg(); URO may coalesce datagrams instead */
 int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 		   udco_control_cb on_control, void *user_data)
 {
-	static uint8_t buf[UDCO_MAX_PKT];
+	static uint8_t buf[UDP_RECV_MAX];
 	int total = 0;
 
 	while (total < UDCO_RX_CAP) {
 		struct sockaddr_storage src;
 		socklen_t srclen = sizeof(src);
-		ssize_t n = os_recvfrom(socket_fd, buf, sizeof(buf),
-					(struct sockaddr *)&src, &srclen);
+		size_t seg;
+		ssize_t n = udp_recv(socket_fd, buf, sizeof(buf),
+				     (struct sockaddr *)&src, &srclen, &seg);
 
 		if (n < 0) {
 			/* a datagram larger than buf: dropped, go on */
@@ -940,9 +941,18 @@ int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 			}
 			return errno == EWOULDBLOCK ? total : -errno;
 		}
-		rx_one(dco, socket_fd, buf, (size_t)n, (struct sockaddr *)&src,
-		       srclen, on_control, user_data);
-		total++;
+		if (n == 0) { /* an empty datagram */
+			total++;
+			continue;
+		}
+		for (size_t off = 0; off < (size_t)n; off += seg) {
+			size_t len = (size_t)n - off < seg ? (size_t)n - off : seg;
+
+			rx_one(dco, socket_fd, buf + off, len,
+			       (struct sockaddr *)&src, srclen, on_control,
+			       user_data);
+			total++;
+		}
 	}
 	return total;
 }

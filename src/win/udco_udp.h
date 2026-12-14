@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * libdco — udco's UDP batching on Windows: USO on send
+ * libdco — udco's UDP batching on Windows: USO on send, URO on receive
  *
  * Copyright (C) 2026 OpenVPN Inc.
  * Author: Lev Stipakov <lev@lestisoftware.fi>
@@ -33,5 +33,17 @@ void udp_batch_add(struct udp_batch *b, int fd, int family,
 		   const uint8_t *pkt, size_t len);
 /* Send what is queued: one call with USO, else one per datagram */
 void udp_batch_flush(struct udp_batch *b);
+
+/* Room for whatever URO coalesces into one receive */
+#define UDP_RECV_MAX 0x10000
+
+/* Have the stack coalesce what @fd receives, where it can: 0, or -1 */
+int udp_enable_uro(int fd);
+/*
+ * Receive on @fd: the bytes received, in datagrams of *@seg bytes but the
+ * last, which may be shorter.  -1 with errno set on failure
+ */
+ssize_t udp_recv(int fd, uint8_t *buf, size_t cap, struct sockaddr *src,
+		 socklen_t *srclen, size_t *seg);
 
 #endif /* UDCO_UDP_H */
