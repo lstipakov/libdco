@@ -1176,3 +1176,8 @@ void udco_free(struct ldco_context *dco)
 	free(u);
 	dco->udco = NULL;
 }
+
+void udco_flush(struct ldco_context *dco)
+{
+	udco_os_flush(dco->udco->os);
+}

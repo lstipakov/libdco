@@ -146,6 +146,14 @@ ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco)
 	return ldco_get_fd(dco);
 }
 
+int ev_wait_handles(struct ldco_context *dco, ldco_wait_handle_t *h, int max)
+{
+	(void)dco;
+	(void)h;
+	(void)max;
+	return 0; /* the backend is in the epoll set */
+}
+
 static void spare_open(struct ldco_context *dco)
 {
 	if (dco->spare_fd < 0)

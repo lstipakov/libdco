@@ -227,6 +227,11 @@ int udco_os_tun_write(struct udco_os *o, const uint8_t *pkt, size_t len)
 	return write(o->tun_fd, pkt, len) < 0 ? -errno : 0;
 }
 
+void udco_os_flush(struct udco_os *o)
+{
+	(void)o; /* tun writes go out one at a time */
+}
+
 /* The next packet from the OS into @buf: its length, or 0 if none waits */
 static size_t tun_read(struct udco_os *o, uint8_t *buf, size_t cap)
 {

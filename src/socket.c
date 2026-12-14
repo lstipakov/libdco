@@ -556,6 +556,8 @@ int ldco_events_run(struct ldco_context *dco,
 		}
 	}
 	tcp_report_dead(dco);
+	if (dco->udco)
+		udco_flush(dco);
 	dco->in_events = false;
 
 	for (int i = 0; i < LDCO_MAX_SOCKETS; i++)
@@ -724,6 +726,25 @@ int ldco_socket_close(ldco_context_t *dco, ldco_socket_t *s)
 	else
 		sock_release(s);
 	return 0;
+}
+
+int ldco_get_wait_handles(ldco_context_t *dco, ldco_wait_handle_t *handles,
+			  int max)
+{
+	int n = 0;
+
+	if (!dco || !handles || max < 1)
+		return -EINVAL;
+	handles[n++] = ldco_get_wait_handle(dco);
+
+	ldco_wait_handle_t h[LDCO_MAX_WAIT_HANDLES - 1];
+	int k = ev_wait_handles(dco, h, LDCO_MAX_WAIT_HANDLES - 1);
+
+	if (n + k > max)
+		return -ENOBUFS;
+	for (int i = 0; i < k; i++)
+		handles[n++] = h[i];
+	return n;
 }
 
 const char *ldco_get_ifname(ldco_context_t *dco)

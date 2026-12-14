@@ -40,6 +40,8 @@ void udco_os_free(struct ldco_context *dco, struct udco_os *os);
 bool udco_os_tun_up(const struct udco_os *os);
 /* Hand one packet to the OS: 0, or negative errno */
 int udco_os_tun_write(struct udco_os *os, const uint8_t *pkt, size_t len);
+/* Send what tun writes the pass queued */
+void udco_os_flush(struct udco_os *os);
 
 /* udco.c, for the platform half */
 struct udco_os *udco_os_of(struct ldco_context *dco);

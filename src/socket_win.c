@@ -135,6 +135,11 @@ ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco)
 	return dco ? dco->ev : NULL;
 }
 
+int ev_wait_handles(struct ldco_context *dco, ldco_wait_handle_t *h, int max)
+{
+	return dco->udco ? udco_wait_handles(dco, h, max) : 0;
+}
+
 void sock_listening(struct ldco_context *dco)
 {
 	(void)dco; /* Winsock has no per-process descriptor limit */

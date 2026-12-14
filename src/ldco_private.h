@@ -230,6 +230,8 @@ void ev_read_more(struct ldco_socket *s);
 int ev_poll(struct ldco_context *dco, struct ldco_ev *out, bool *backend);
 /* The errno a finished connect on @s ended with, 0 if it connected */
 int ev_connect_err(struct ldco_socket *s);
+/* Handles to wait on besides ldco_get_wait_handle()'s, at most @max */
+int ev_wait_handles(struct ldco_context *dco, ldco_wait_handle_t *h, int max);
 /* @dco has a listener */
 void sock_listening(struct ldco_context *dco);
 /* Out of descriptors: refuse one connection pending on @l, if any */
@@ -255,6 +257,14 @@ int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix);
 int udco_init(struct ldco_context *dco);
 void udco_free(struct ldco_context *dco);
 int udco_get_fd(struct ldco_context *dco);
+#ifdef _WIN32
+/* Run the tun over @dev, an ovpn-dco-win device; takes @dev */
+int udco_attach_dev(struct ldco_context *dco, HANDLE dev);
+/* The tun's own handles to wait on, at most @max: how many */
+int udco_wait_handles(struct ldco_context *dco, HANDLE *h, int max);
+#endif
+/* Send what the pass queued, to peers and to the tun */
+void udco_flush(struct ldco_context *dco);
 int udco_process_events(struct ldco_context *dco);
 int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 		  uint32_t rx_id, struct ldco_socket *sock,

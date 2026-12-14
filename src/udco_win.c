@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * libdco — udco's Windows half: no tun yet, the tick a threadpool timer,
- * and the socket drain one recvfrom() at a time
+ * libdco — udco's Windows half: the tun is an ovpn-dco-win device in packet
+ * mode (udco_tun_win.c), the tick a threadpool timer, and the socket drain
+ * one recvfrom() at a time
  *
- * The timer sets dco->ev, the context's event: there is no backend fd.
+ * The timer sets dco->ev, the context's event, and the device its own read
+ * event, which udco_wait_handles() adds: there is no backend fd.
  *
  * Copyright (C) 2026 OpenVPN Inc.
  * Author: Lev Stipakov <lev@lestisoftware.fi>
@@ -13,11 +15,13 @@
 #include <stdlib.h>
 
 #include "udco_os.h"
+#include "udco_tun_win.h"
 
 struct udco_os {
 	/* The timer ticks by setting the context's event (dco->ev) */
 	PTP_TIMER timer;
 	int64_t next_tick; /* ms, os_now_ms() */
+	struct pkt_dev *pkt; /* the tun: ovpn-dco-win in packet mode */
 };
 
 /* Windows has no tun fd */
@@ -76,22 +80,24 @@ void udco_os_free(struct ldco_context *dco, struct udco_os *o)
 	SetThreadpoolTimer(o->timer, NULL, 0, 0);
 	WaitForThreadpoolTimerCallbacks(o->timer, TRUE);
 	CloseThreadpoolTimer(o->timer);
+	pkt_close(o->pkt);
 	free(o);
 }
 
-/* No tun on Windows yet */
 bool udco_os_tun_up(const struct udco_os *o)
 {
-	(void)o;
-	return false;
+	return o->pkt && pkt_alive(o->pkt);
 }
 
 int udco_os_tun_write(struct udco_os *o, const uint8_t *pkt, size_t len)
 {
-	(void)o;
-	(void)pkt;
-	(void)len;
-	return -ENODEV;
+	return pkt_write(o->pkt, pkt, len);
+}
+
+void udco_os_flush(struct udco_os *o)
+{
+	if (o->pkt)
+		pkt_flush(o->pkt);
 }
 
 int udco_get_fd(struct ldco_context *dco)
@@ -100,10 +106,36 @@ int udco_get_fd(struct ldco_context *dco)
 	return -1; /* the backend sets dco->ev instead */
 }
 
+int udco_attach_dev(struct ldco_context *dco, HANDLE dev)
+{
+	struct udco_os *o = udco_os_of(dco);
+
+	pkt_close(o->pkt);
+	o->pkt = pkt_open(dev);
+	return o->pkt ? 0 : -errno;
+}
+
+int udco_wait_handles(struct ldco_context *dco, HANDLE *h, int max)
+{
+	struct udco_os *o = udco_os_of(dco);
+
+	return o->pkt ? pkt_handles(o->pkt, h, max) : 0;
+}
+
 int udco_process_events(struct ldco_context *dco)
 {
 	struct udco_os *o = udco_os_of(dco);
 	int64_t now = os_now_ms();
+	uint8_t pkt[UDCO_MAX_PKT];
+	size_t len;
+	int burst = 0;
+
+	while (burst++ < UDCO_TX_BURST && o->pkt &&
+	       (len = pkt_read(o->pkt, pkt, sizeof(pkt))) > 0)
+		udco_tun_tx(dco, pkt, len);
+	/* a burst left more: come back */
+	if (burst > UDCO_TX_BURST)
+		SetEvent(dco->ev);
 
 	if (now >= o->next_tick) {
 		/* after a sleep, tick once, not once per missed second */
