@@ -43,7 +43,8 @@ if is_windows
       dependencies        : deps)
     udco = static_library('dco-udco',
       sources             : ['src/udco.c', 'src/socket.c',
-                             'src/dco_userspace_only.c', 'src/win/udco_tun.c'],
+                             'src/dco_userspace_only.c', 'src/win/udco_tun.c',
+                             'src/win/udco_udp.c'],
       include_directories : inc,
       c_args              : c_args + uw_args,
       dependencies        : deps + [dependency('libcrypto')])
@@ -110,6 +111,13 @@ if is_windows
       c_args              : c_args,
       build_by_default    : false)
     test('udco-tun', test_udco_tun)
+    test_udco_udp = executable('test-udco-udp',
+      sources             : ['tests/test_udco_udp.c', 'src/win/udco_udp.c'],
+      include_directories : inc,
+      c_args              : c_args + ['-D_CRT_SECURE_NO_WARNINGS'],
+      dependencies        : deps,
+      build_by_default    : false)
+    test('udco-udp', test_udco_udp)
 else
     test_sockets = executable('test-sockets',
       sources             : ['tests/test_sockets.c'],

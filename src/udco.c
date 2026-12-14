@@ -43,6 +43,7 @@
 
 #ifdef _WIN32
 #include "win/udco_tun.h"
+#include "win/udco_udp.h"
 #else
 #include <arpa/inet.h>
 #include <linux/if_tun.h>
@@ -170,6 +171,7 @@ struct udco {
 	PTP_TIMER timer;
 	int64_t next_tick; /* ms, os_now_ms() */
 	struct pkt_dev *pkt; /* the tun: ovpn-dco-win in packet mode */
+	struct udp_batch *txb; /* data packets the pass has not sent yet */
 #else
 	int tun_fd;
 	int epoll_fd;
@@ -557,12 +559,20 @@ static int udco_peer_tx(struct udco_peer *p, const uint8_t *payload,
 		if (ldco_tcp_queue(p->sock, out, outlen) < 0)
 			return -ENOBUFS;
 	} else {
+#ifdef _WIN32
+		/* sent with others at the end of the pass, see udco_udp.c */
+		udp_batch_add(p->sock->dco->udco->txb, p->sockfd,
+			      p->sock->family,
+			      (const struct sockaddr *)&p->remote,
+			      p->remote_len, out, outlen);
+#else
 		ssize_t n = os_sendto(p->sockfd, p->sock->family, out, outlen,
 				      (const struct sockaddr *)&p->remote,
 				      p->remote_len);
 
 		if (n < 0)
 			return -errno;
+#endif
 	}
 
 	p->last_tx = now_sec();
@@ -1081,6 +1091,7 @@ int udco_wait_handles(struct ldco_context *dco, HANDLE *h, int max)
 
 void udco_flush(struct ldco_context *dco)
 {
+	udp_batch_flush(dco->udco->txb);
 	if (dco->udco->pkt)
 		pkt_flush(dco->udco->pkt);
 }
@@ -1438,8 +1449,9 @@ int udco_init(struct ldco_context *dco)
 		return -ENOMEM;
 	dco->udco = u;
 
+	u->txb = calloc(1, sizeof(*u->txb));
 	u->timer = CreateThreadpoolTimer(timer_cb, dco->ev, NULL);
-	if (!u->timer) {
+	if (!u->txb || !u->timer) {
 		udco_free(dco);
 		return -ENOMEM;
 	}
@@ -1470,6 +1482,7 @@ void udco_free(struct ldco_context *dco)
 		CloseThreadpoolTimer(u->timer);
 	}
 	pkt_close(u->pkt);
+	free(u->txb);
 	free(u);
 	dco->udco = NULL;
 }

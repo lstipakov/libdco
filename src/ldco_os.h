@@ -179,28 +179,38 @@ static inline ssize_t os_recv(int fd, void *buf, size_t len)
 	return n == SOCKET_ERROR ? os_fail() : n;
 }
 
-/* @family is the socket's: Winsock sends to an IPv4 address from a
- * dual-stack socket only as IPv4-mapped
+/* Where to send to @dst from a socket of @family: Winsock sends to an
+ * IPv4 address from a dual-stack socket only as IPv4-mapped, built in @m6
  */
+static inline const struct sockaddr *os_dst(int family,
+					    const struct sockaddr *dst,
+					    socklen_t *dstlen,
+					    struct sockaddr_in6 *m6)
+{
+	if (family == AF_INET6 && dst->sa_family == AF_INET &&
+	    *dstlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+		const struct sockaddr_in *s4 = (const struct sockaddr_in *)dst;
+
+		memset(m6, 0, sizeof(*m6));
+		m6->sin6_family = AF_INET6;
+		m6->sin6_port = s4->sin_port;
+		m6->sin6_addr.s6_addr[10] = 0xff;
+		m6->sin6_addr.s6_addr[11] = 0xff;
+		memcpy(&m6->sin6_addr.s6_addr[12], &s4->sin_addr, 4);
+		*dstlen = sizeof(*m6);
+		return (const struct sockaddr *)m6;
+	}
+	return dst;
+}
+
+/* @family is the socket's, see os_dst() */
 static inline ssize_t os_sendto(int fd, int family, const void *buf,
 				size_t len, const struct sockaddr *dst,
 				socklen_t dstlen)
 {
 	struct sockaddr_in6 m6;
 
-	if (family == AF_INET6 && dst->sa_family == AF_INET &&
-	    dstlen >= (socklen_t)sizeof(struct sockaddr_in)) {
-		const struct sockaddr_in *s4 = (const struct sockaddr_in *)dst;
-
-		memset(&m6, 0, sizeof(m6));
-		m6.sin6_family = AF_INET6;
-		m6.sin6_port = s4->sin_port;
-		m6.sin6_addr.s6_addr[10] = 0xff;
-		m6.sin6_addr.s6_addr[11] = 0xff;
-		memcpy(&m6.sin6_addr.s6_addr[12], &s4->sin_addr, 4);
-		dst = (const struct sockaddr *)&m6;
-		dstlen = sizeof(m6);
-	}
+	dst = os_dst(family, dst, &dstlen, &m6);
 
 	int n = sendto(os_sock(fd), buf, len > INT_MAX ? INT_MAX : (int)len, 0,
 		       dst, dstlen);

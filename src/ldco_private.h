@@ -221,7 +221,7 @@ int udco_get_fd(struct ldco_context *dco);
 int udco_attach_dev(struct ldco_context *dco, HANDLE dev);
 /* The tun's own handles to wait on, at most @max: how many */
 int udco_wait_handles(struct ldco_context *dco, HANDLE *h, int max);
-/* Hand what the pass queued for the tun to the OS */
+/* Send what the pass queued, to peers and to the tun */
 void udco_flush(struct ldco_context *dco);
 #endif
 int udco_process_events(struct ldco_context *dco);
