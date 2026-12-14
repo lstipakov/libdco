@@ -102,6 +102,7 @@ struct ldco_socket {
 	bool dead_reported; /* socket_closed has fired */
 	int dead_err; /* for socket_closed: 0 or a negative errno */
 	bool want_write; /* EPOLLOUT armed: queued bytes await the socket */
+	bool tx_deferred; /* data packets queued for the end of the pass */
 #ifdef _WIN32
 	int connect_err; /* the connect's outcome, from FD_CONNECT */
 	bool rx_more; /* the read budget ran out: read again next pass */
@@ -176,6 +177,7 @@ struct ldco_context {
 	HANDLE ev;
 #endif
 	bool in_events; /* inside ldco_events_run(): defer socket frees */
+	bool tcp_deferred; /* a TCP socket has tx_deferred set */
 	struct ldco_socket socks[LDCO_MAX_SOCKETS];
 	struct ldco_peer_sock *peer_socks; /* unordered */
 	unsigned int n_peer_socks, cap_peer_socks;
@@ -192,6 +194,8 @@ void ldco_events_free(struct ldco_context *dco);
 void ldco_sock_peer_gone(struct ldco_context *dco, uint32_t peer_id);
 /* Frame @pkt and queue it on TCP connection @s: 0, or a negative errno */
 int ldco_tcp_queue(struct ldco_socket *s, const uint8_t *pkt, size_t len);
+/* The same for a data packet, which an event pass sends at its end */
+int ldco_tcp_queue_data(struct ldco_socket *s, const uint8_t *pkt, size_t len);
 /* Register @peer_id with the backend on socket @s (dco.c, the shims) */
 int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
 			  uint32_t tx_id, uint32_t rx_id, struct ldco_socket *s,

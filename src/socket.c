@@ -75,6 +75,8 @@
 #define TCP_TXBUF_DATA_MAX (256u << 10)
 /* A peer that leaves this much unsent is declared dead */
 #define TCP_TXBUF_MAX (1u << 20)
+/* Deferred data packets are sent once this much is queued */
+#define TCP_DEFER_MAX (64u << 10)
 
 /* Opcodes of data packets (P_DATA_V1, P_DATA_V2) */
 #define OP_DATA_V1 6
@@ -374,7 +376,7 @@ static int tcp_flush(struct ldco_socket *s)
 	return 0;
 }
 
-int ldco_tcp_queue(struct ldco_socket *s, const uint8_t *pkt, size_t len)
+static int tcp_enqueue(struct ldco_socket *s, const uint8_t *pkt, size_t len)
 {
 	if (s->dead)
 		return -ENOTCONN;
@@ -416,12 +418,52 @@ int ldco_tcp_queue(struct ldco_socket *s, const uint8_t *pkt, size_t len)
 	s->txbuf[s->txlen++] = (uint8_t)(len & 0xff);
 	memcpy(s->txbuf + s->txlen, pkt, len);
 	s->txlen += len;
+	return 0;
+}
 
+int ldco_tcp_queue(struct ldco_socket *s, const uint8_t *pkt, size_t len)
+{
+	int ret = tcp_enqueue(s, pkt, len);
+
+	if (ret < 0)
+		return ret;
 	if (s->connecting) {
 		tcp_update_events(s);
 		return 0; /* sent once the connection is up */
 	}
 	return tcp_flush(s);
+}
+
+int ldco_tcp_queue_data(struct ldco_socket *s, const uint8_t *pkt, size_t len)
+{
+	if (!s->dco->in_events || s->connecting)
+		return ldco_tcp_queue(s, pkt, len);
+
+	int ret = tcp_enqueue(s, pkt, len);
+
+	if (ret < 0)
+		return ret;
+	if (s->txlen - s->txoff >= TCP_DEFER_MAX)
+		return tcp_flush(s);
+	s->tx_deferred = true;
+	s->dco->tcp_deferred = true;
+	return 0;
+}
+
+/* Send the data packets the pass queued: one send() a connection */
+static void tcp_flush_deferred(struct ldco_context *dco)
+{
+	if (!dco->tcp_deferred)
+		return;
+	dco->tcp_deferred = false;
+	for (int i = 0; i < LDCO_MAX_SOCKETS; i++) {
+		struct ldco_socket *s = &dco->socks[i];
+
+		if (s->tx_deferred) {
+			s->tx_deferred = false;
+			tcp_flush(s);
+		}
+	}
 }
 
 /* The non-blocking connect() finished, one way or the other */
@@ -762,6 +804,7 @@ int ldco_events_run(struct ldco_context *dco,
 			break;
 		}
 	}
+	tcp_flush_deferred(dco);
 	tcp_report_dead(dco);
 	if (dco->udco)
 		udco_flush(dco);
@@ -831,6 +874,7 @@ int ldco_events_run(struct ldco_context *dco,
 			break;
 		}
 	}
+	tcp_flush_deferred(dco);
 	tcp_report_dead(dco);
 	dco->in_events = false;
 
