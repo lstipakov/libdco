@@ -2,7 +2,7 @@
 /*
  * libdco — udco's Windows half: the tun is an ovpn-dco-win device in packet
  * mode (udco_tun_win.c), the tick a threadpool timer, and the socket drain
- * one recvfrom() at a time
+ * one recvmsg() at a time, which URO may fill with several datagrams
  *
  * The timer sets dco->ev, the context's event, and the device its own read
  * event, which udco_wait_handles() adds: there is no backend fd.
@@ -16,6 +16,7 @@
 
 #include "udco_os.h"
 #include "udco_tun_win.h"
+#include "udco_udp.h"
 
 struct udco_os {
 	/* The timer ticks by setting the context's event (dco->ev) */
@@ -146,18 +147,19 @@ int udco_process_events(struct ldco_context *dco)
 	return 0;
 }
 
-/* Winsock has no recvmmsg(): one datagram at a time */
+/* Winsock has no recvmmsg(); URO may coalesce datagrams instead */
 int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 		   udco_control_cb on_control, void *user_data)
 {
-	static uint8_t buf[UDCO_MAX_PKT];
+	static uint8_t buf[UDP_RECV_MAX];
 	int total = 0;
 
 	while (total < UDCO_RX_CAP) {
 		struct sockaddr_storage src;
 		socklen_t srclen = sizeof(src);
-		ssize_t n = os_recvfrom(socket_fd, buf, sizeof(buf),
-					(struct sockaddr *)&src, &srclen);
+		size_t seg;
+		ssize_t n = udp_recv(socket_fd, buf, sizeof(buf),
+				     (struct sockaddr *)&src, &srclen, &seg);
 
 		if (n < 0) {
 			/* a datagram larger than buf: dropped, go on */
@@ -167,10 +169,9 @@ int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 			}
 			return errno == EWOULDBLOCK ? total : -errno;
 		}
-		udco_rx_one(dco, socket_fd, buf, (size_t)n,
-			    (struct sockaddr *)&src, srclen, on_control,
-			    user_data);
-		total++;
+		total += udco_rx_split(dco, socket_fd, buf, (size_t)n, seg,
+				       (struct sockaddr *)&src, srclen,
+				       on_control, user_data);
 	}
 	return total;
 }

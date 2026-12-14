@@ -14,6 +14,7 @@
 #include <errno.h>
 
 #include "ldco_private.h"
+#include "udco_udp.h"
 
 #include <iphlpapi.h>
 #include <mswsock.h>
@@ -168,6 +169,7 @@ void sock_udp_setup(struct ldco_context *dco, int fd)
 	(void)dco;
 	WSAIoctl(os_sock(fd), SIO_UDP_CONNRESET, &off, sizeof(off), NULL, 0,
 		 &n, NULL, NULL);
+	udp_enable_gro(fd);
 }
 
 int sock_wait_writable(int fd, int ms)

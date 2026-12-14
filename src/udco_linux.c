@@ -13,20 +13,16 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <linux/if_tun.h>
-#include <net/if.h>
-#include <sys/epoll.h>
 #include <sys/ioctl.h>
-#include <sys/socket.h>
 #include <sys/timerfd.h>
 
 #include "udco_os.h"
+#include "udco_udp.h"
 
 struct udco_os {
 	int tun_fd;
@@ -289,7 +285,12 @@ int udco_process_events(struct ldco_context *dco)
 int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 		   udco_control_cb on_control, void *user_data)
 {
-	static uint8_t bufs[UDCO_RX_BATCH][UDCO_MAX_PKT];
+	/* each may hold datagrams UDP_GRO coalesced */
+	static uint8_t bufs[UDCO_RX_BATCH][UDP_RECV_MAX];
+	static union {
+		struct cmsghdr h;
+		uint8_t b[UDP_GRO_CTRL];
+	} ctrl[UDCO_RX_BATCH];
 	static struct iovec iov[UDCO_RX_BATCH];
 	static struct mmsghdr msgs[UDCO_RX_BATCH];
 	static struct sockaddr_storage srcs[UDCO_RX_BATCH];
@@ -304,6 +305,8 @@ int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 			msgs[i].msg_hdr.msg_iovlen = 1;
 			msgs[i].msg_hdr.msg_name = &srcs[i];
 			msgs[i].msg_hdr.msg_namelen = sizeof(srcs[i]);
+			msgs[i].msg_hdr.msg_control = &ctrl[i];
+			msgs[i].msg_hdr.msg_controllen = sizeof(ctrl[i].b);
 		}
 
 		int n = recvmmsg(socket_fd, msgs, UDCO_RX_BATCH, MSG_DONTWAIT, NULL);
@@ -314,13 +317,15 @@ int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 		if (n == 0)
 			break;
 
-		for (int i = 0; i < n; i++)
-			udco_rx_one(dco, socket_fd, bufs[i], msgs[i].msg_len,
-				    (struct sockaddr *)&srcs[i],
-				    msgs[i].msg_hdr.msg_namelen, on_control,
-				    user_data);
+		for (int i = 0; i < n; i++) {
+			size_t len = msgs[i].msg_len;
 
-		total += n;
+			total += udco_rx_split(dco, socket_fd, bufs[i], len,
+					       udp_gro_seg(&msgs[i].msg_hdr, len),
+					       (struct sockaddr *)&srcs[i],
+					       msgs[i].msg_hdr.msg_namelen,
+					       on_control, user_data);
+		}
 		if (n < UDCO_RX_BATCH)
 			break; /* socket drained */
 	}

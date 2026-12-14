@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
  * udco_udp.c over loopback: batches cut back into the datagrams they
- * carried, in order, with or without segmentation offload.
+ * carried, in order, with or without segmentation offload, and coalesced
+ * receives cut apart again.
  */
 
 #define _GNU_SOURCE
@@ -84,6 +85,39 @@ static int recv_one(int fd, uint8_t *buf, size_t cap)
 	return (int)os_recvfrom(fd, buf, cap, NULL, NULL);
 }
 
+/* One receive on @fd, maybe coalesced: its length, its datagram size in
+ * *@seg and its source port in *@port */
+static ssize_t recv_seg(int fd, uint8_t *buf, size_t cap, size_t *seg,
+			uint16_t *port)
+{
+	struct sockaddr_storage src;
+	socklen_t sl = sizeof(src);
+	ssize_t n;
+#ifdef _WIN32
+	n = udp_recv(fd, buf, cap, (struct sockaddr *)&src, &sl, seg);
+#else
+	union {
+		struct cmsghdr h;
+		char b[UDP_GRO_CTRL];
+	} ctrl;
+	struct iovec iov = { .iov_base = buf, .iov_len = cap };
+	struct msghdr m = {
+		.msg_name = &src,
+		.msg_namelen = sl,
+		.msg_iov = &iov,
+		.msg_iovlen = 1,
+		.msg_control = &ctrl,
+		.msg_controllen = sizeof(ctrl.b),
+	};
+
+	n = recvmsg(fd, &m, MSG_DONTWAIT);
+	if (n > 0)
+		*seg = udp_gro_seg(&m, (size_t)n);
+#endif
+	*port = ((struct sockaddr_in *)&src)->sin_port;
+	return n;
+}
+
 static int expect(int fd, size_t len, uint8_t tag)
 {
 	uint8_t buf[0x10000], want[0x10000];
@@ -160,6 +194,44 @@ int main(void)
 	for (int i = 0; i < 100; i++)
 		CHECK(expect(rxa, 1424, (uint8_t)i));
 
-	printf("udco udp: ok\n");
+	/* whatever the stack coalesces comes apart again, in order */
+	struct sockaddr_in rc;
+	int rxc = udp_open(AF_INET, &rc);
+	static uint8_t rbuf[UDP_RECV_MAX];
+	int got = 0, recvs = 0;
+
+	int gro = udp_enable_gro(rxc) == 0;
+	for (int i = 0; i < 20; i++) {
+		fill(pkt, 1200, (uint8_t)(100 + i));
+		udp_batch_add(&b, tx4, AF_INET, (struct sockaddr *)&rc,
+			      sizeof(rc), pkt, 1200);
+	}
+	fill(pkt, 500, 120);
+	udp_batch_add(&b, tx4, AF_INET, (struct sockaddr *)&rc, sizeof(rc),
+		      pkt, 500);
+	udp_batch_flush(&b);
+	while (got < 21) {
+		size_t seg = 0;
+		uint16_t port = 0;
+		ssize_t n;
+
+		CHECK(readable(rxc));
+		n = recv_seg(rxc, rbuf, sizeof(rbuf), &seg, &port);
+		CHECK(n > 0 && seg > 0);
+		CHECK(port != 0);
+		recvs++;
+		for (size_t off = 0; off < (size_t)n; off += seg) {
+			size_t len = (size_t)n - off < seg ? (size_t)n - off : seg;
+			uint8_t want[1200];
+
+			fill(want, got < 20 ? 1200 : 500, (uint8_t)(100 + got));
+			CHECK(len == (got < 20 ? 1200u : 500u));
+			CHECK(memcmp(rbuf + off, want, len) == 0);
+			got++;
+		}
+	}
+
+	printf("udco udp: ok (coalescing %s, 21 received in %d calls)\n",
+	       gro ? "on" : "refused", recvs);
 	return 0;
 }

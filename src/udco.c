@@ -809,9 +809,10 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 	return 0;
 }
 
-void udco_rx_one(struct ldco_context *dco, int socket_fd, uint8_t *pkt,
-		 size_t len, struct sockaddr *src, socklen_t srclen,
-		 udco_control_cb on_control, void *user_data)
+/* One datagram drained off a socket: decrypt data, hand control back */
+static void rx_one(struct ldco_context *dco, int socket_fd, uint8_t *pkt,
+		   size_t len, struct sockaddr *src, socklen_t srclen,
+		   udco_control_cb on_control, void *user_data)
 {
 	if (len < 1)
 		return;
@@ -826,6 +827,24 @@ void udco_rx_one(struct ldco_context *dco, int socket_fd, uint8_t *pkt,
 	} else if (on_control) {
 		on_control(socket_fd, pkt, len, src, srclen, user_data);
 	}
+}
+
+int udco_rx_split(struct ldco_context *dco, int socket_fd, uint8_t *buf,
+		  size_t n, size_t seg, struct sockaddr *src, socklen_t srclen,
+		  udco_control_cb on_control, void *user_data)
+{
+	int count = 0;
+
+	if (n == 0) /* an empty datagram */
+		return 1;
+	for (size_t off = 0; off < n; off += seg) {
+		size_t len = n - off < seg ? n - off : seg;
+
+		rx_one(dco, socket_fd, buf + off, len, src, srclen, on_control,
+		       user_data);
+		count++;
+	}
+	return count;
 }
 
 /* ------------------------------------------------------------------ */

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * libdco — udco's UDP batching: segmentation offload on send
+ * libdco — udco's UDP batching: segmentation offload on send, coalescing
+ * on receive
  *
  * A data packet is queued, not sent, while it can join the batch: same
  * socket, same destination, the size of those before it or shorter (which
@@ -12,6 +13,11 @@
  * when the stack says it cannot, or when a batch it refused goes out one
  * datagram a call: then it was the segmenting (say, datagrams over the
  * path MTU), and every later batch would fail the same way.
+ *
+ * On receive the stack hands over several datagrams from one source in one
+ * buffer, with their size in a control message: UDP_COALESCED_INFO on
+ * Windows (URO), UDP_GRO on Linux.  Without it each receive holds one
+ * datagram.
  *
  * Copyright (C) 2026 OpenVPN Inc.
  * Author: Lev Stipakov <lev@lestisoftware.fi>

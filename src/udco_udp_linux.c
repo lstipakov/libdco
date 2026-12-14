@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
- * libdco — udco's UDP offload on Linux: GSO (UDP_SEGMENT) on send
+ * libdco — udco's UDP offload on Linux: GSO (UDP_SEGMENT) on send, UDP_GRO
+ * on receive
  *
  * Copyright (C) 2026 OpenVPN Inc.
  * Author: Lev Stipakov <lev@lestisoftware.fi>
@@ -69,4 +70,31 @@ int udp_send_segmented(struct udp_batch *b)
 	}
 	/* datagrams over the path MTU, or something else wrong */
 	return errno == EINVAL || errno == EMSGSIZE ? -2 : -1;
+}
+
+#ifndef UDP_GRO /* linux/udp.h, 5.0 */
+#define UDP_GRO 104
+#endif
+
+int udp_enable_gro(int fd)
+{
+	int on = 1;
+
+	/* refused before 5.0: receives stay one datagram each */
+	return setsockopt(fd, SOL_UDP, UDP_GRO, &on, sizeof(on)) == 0 ? 0 : -1;
+}
+
+size_t udp_gro_seg(const struct msghdr *m, size_t n)
+{
+	for (struct cmsghdr *c = CMSG_FIRSTHDR((struct msghdr *)m); c;
+	     c = CMSG_NXTHDR((struct msghdr *)m, c)) {
+		int size;
+
+		if (c->cmsg_level != SOL_UDP || c->cmsg_type != UDP_GRO)
+			continue;
+		memcpy(&size, CMSG_DATA(c), sizeof(size));
+		if (size > 0 && (size_t)size < n)
+			return (size_t)size;
+	}
+	return n;
 }

@@ -18,6 +18,7 @@
 #include <sys/eventfd.h>
 
 #include "ldco_private.h"
+#include "udco_udp.h"
 
 /* epoll user data: the backend, the eventfd, and i + EV_SOCK for socks[i] */
 #define EV_BACKEND 0
@@ -90,11 +91,6 @@ int ev_set_write(struct ldco_socket *s, bool want)
 	return epoll_ctl(s->dco->ev_fd, EPOLL_CTL_MOD, s->fd, &ev);
 }
 
-void ev_read_more(struct ldco_socket *s)
-{
-	(void)s; /* level-triggered: epoll reports the rest next pass */
-}
-
 void ev_wake(struct ldco_context *dco)
 {
 	uint64_t one = 1;
@@ -102,6 +98,11 @@ void ev_wake(struct ldco_context *dco)
 	if (write(dco->notify_fd, &one, sizeof(one)) < 0) {
 		/* the counter is saturated: a wakeup is pending */
 	}
+}
+
+void ev_read_more(struct ldco_socket *s)
+{
+	(void)s; /* level-triggered: epoll reports the rest next pass */
 }
 
 int ev_poll(struct ldco_context *dco, struct ldco_ev *out, bool *backend)
@@ -186,12 +187,6 @@ bool sock_refuse_one(struct ldco_socket *l)
 	return fd >= 0;
 }
 
-void sock_udp_setup(struct ldco_context *dco, int fd)
-{
-	(void)dco;
-	(void)fd;
-}
-
 void sock_set_buffers(int fd, int size)
 {
 	if (size <= 0)
@@ -201,6 +196,12 @@ void sock_set_buffers(int fd, int size)
 		setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
 	if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &size, sizeof(size)) < 0)
 		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+}
+
+void sock_udp_setup(struct ldco_context *dco, int fd)
+{
+	if (dco->udco) /* the kernel's ovpn takes one datagram at a time */
+		udp_enable_gro(fd);
 }
 
 int sock_wait_writable(int fd, int ms)

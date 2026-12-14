@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * libdco — udco's UDP batching: segmentation offload on send
+ * libdco — udco's UDP batching: segmentation offload on send, coalescing
+ * on receive
  *
  * Copyright (C) 2026 OpenVPN Inc.
  * Author: Lev Stipakov <lev@lestisoftware.fi>
@@ -46,5 +47,28 @@ int udp_can_segment(int fd);
 int udp_send_segmented(struct udp_batch *b);
 /* Segmented sends fail: one datagram a call from now on */
 void udp_segment_off(void);
+
+/* Room for whatever the stack coalesces into one receive */
+#define UDP_RECV_MAX 0x10000
+
+/*
+ * Have the stack coalesce what @fd receives, where it can (URO on Windows,
+ * UDP_GRO on Linux): 0, or -1.  Only for a socket udco reads itself: the
+ * kernel's ovpn takes one datagram at a time
+ */
+int udp_enable_gro(int fd);
+#ifdef _WIN32
+/*
+ * Receive on @fd: the bytes received, in datagrams of *@seg bytes but the
+ * last, which may be shorter.  -1 with errno set on failure
+ */
+ssize_t udp_recv(int fd, uint8_t *buf, size_t cap, struct sockaddr *src,
+		 socklen_t *srclen, size_t *seg);
+#else
+/* Control room a receive needs for udp_gro_seg() */
+#define UDP_GRO_CTRL CMSG_SPACE(sizeof(int))
+/* The datagram size in the @n bytes @m received: @n unless coalesced */
+size_t udp_gro_seg(const struct msghdr *m, size_t n);
+#endif
 
 #endif /* UDCO_UDP_H */
