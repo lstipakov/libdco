@@ -118,6 +118,14 @@ if is_windows
       dependencies        : deps,
       build_by_default    : false)
     test('udco-udp', test_udco_udp)
+    test_udco_tcp = executable('test-udco-tcp',
+      sources             : ['tests/test_udco_tcp.c'],
+      include_directories : inc,
+      c_args              : c_args + ['-D_CRT_SECURE_NO_WARNINGS'],
+      link_with           : libdco,
+      dependencies        : deps,
+      build_by_default    : false)
+    test('udco-tcp', test_udco_tcp, env : ['LIBDCO_BACKEND=userspace'])
 else
     test_sockets = executable('test-sockets',
       sources             : ['tests/test_sockets.c'],
