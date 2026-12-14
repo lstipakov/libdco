@@ -24,7 +24,8 @@ if is_windows
     # src/win/COPYRIGHT.MIT).  MSVC exports only what libdco.def lists.
     c_args   = ['-D_WIN32_WINNT=0x0A00', '-DWIN32_LEAN_AND_MEAN']
     deps     = [cc.find_library('ws2_32'), cc.find_library('setupapi'),
-                cc.find_library('cfgmgr32'), cc.find_library('iphlpapi')]
+                cc.find_library('cfgmgr32'), cc.find_library('iphlpapi'),
+                dependency('libcrypto')]
 
     dwin_args = []
     uw_args   = ['-DLIBDCO_USERSPACE_ONLY', '-D_CRT_SECURE_NO_WARNINGS']
@@ -47,7 +48,7 @@ if is_windows
                              'src/win/udco_udp.c'],
       include_directories : inc,
       c_args              : c_args + uw_args,
-      dependencies        : deps + [dependency('libcrypto')])
+      dependencies        : deps)
 
     sources  = ['src/win/front.c']
     lib_args = {'vs_module_defs' : 'src/win/libdco.def',
