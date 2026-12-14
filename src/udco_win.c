@@ -144,6 +144,8 @@ int udco_process_events(struct ldco_context *dco)
 							   o->next_tick + 1000;
 		udco_timer_tick(dco);
 	}
+	if (o->pkt && !pkt_alive(o->pkt))
+		return -ENODEV; /* the device is gone: no tunnel any more */
 	return 0;
 }
 

@@ -406,7 +406,9 @@ unsigned int ldco_get_ifindex(ldco_context_t *dco);
  *
  * @return  0 on success; negative errno on a fatal error, or on a receive
  *          error on an owned socket (the other sockets are still drained);
- *          -EBUSY when called from within a callback
+ *          -EBUSY when called from within a callback; -ENODEV on Windows
+ *          once the adapter is gone, which leaves the context without a
+ *          tunnel
  */
 int ldco_process_events(ldco_context_t *dco);
 
