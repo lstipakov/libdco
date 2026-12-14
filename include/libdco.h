@@ -431,8 +431,9 @@ int ldco_process_events(ldco_context_t *dco);
  * prefix and keeps one ordered send queue per connection, so the
  * consumer only ever sees whole packets.
  *
- * Windows (ovpn-dco-win): owned UDP sockets are the only transport, and
- * ldco_tcp_listen() and ldco_tcp_connect() fail with EOPNOTSUPP.  The
+ * Windows, ovpn-dco-win backend: owned UDP sockets are the only transport,
+ * and ldco_tcp_listen() and ldco_tcp_connect() fail with EOPNOTSUPP (udco
+ * on Windows has TCP too).  The
  * driver creates each socket and carries its control packets over the
  * device handle; there is no fd, so socket_created never fires and @bufsize
  * is ignored.  The driver's own limit on open sockets (OVPN_MP_MAX_SOCKETS

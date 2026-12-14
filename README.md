@@ -71,8 +71,8 @@ reports which one is active.
 On Windows the default is ovpn-dco-win, and `LIBDCO_BACKEND=userspace`
 picks udco, once per process. udco runs over a device handle passed to
 `ldco_new_handle()`, which it puts in the driver's packet mode: the adapter's packets come to libdco, which encrypts them and
-sends them over its own sockets. `ldco_new()` on udco gives a context without
-an adapter.
+sends them over its own UDP or TCP sockets. `ldco_new()` on udco gives a
+context without an adapter.
 
 The ovpn-dco-win backend runs the adapter in multi-peer mode, so a client is a multi-peer interface with one peer that
 reaches its networks through `ldco_route_add()` (a driver iroute). Peers live
