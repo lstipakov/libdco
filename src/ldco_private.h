@@ -150,8 +150,8 @@ struct ldco_context {
 	 */
 	struct udco *udco;
 
-	/* Event loop (socket.c): ev_fd is the epoll set ldco_get_fd()
-	 * returns.  It holds the backend's own fd (the netlink socket, or
+	/* Event loop on Linux (socket_linux.c): ev_fd is the epoll set
+	 * ldco_get_fd() returns.  It holds the backend's own fd (the netlink socket, or
 	 * udco's epoll set) and every owned transport socket.
 	 */
 	int ev_fd;
@@ -173,7 +173,9 @@ struct ldco_context {
 /* Shared internal helpers (implemented in dco.c)                       */
 /* ------------------------------------------------------------------ */
 
-/* socket.c: owned transport sockets and the event loop that drains them */
+/* socket.c and its platform half: owned transport sockets and the event
+ * loop that drains them
+ */
 int ldco_events_init(struct ldco_context *dco, int backend_fd);
 void ldco_events_free(struct ldco_context *dco);
 /* A peer is gone, by ldco_del_peer() or the backend: its socket is free */
@@ -189,6 +191,39 @@ int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
 			  const struct in6_addr *vpn_ipv6);
 int ldco_events_run(struct ldco_context *dco,
 		    int (*backend_process)(struct ldco_context *dco));
+
+/*
+ * socket.c's platform half (socket_linux.c).  Socket events are in epoll's
+ * bits.
+ */
+struct ldco_ev {
+	struct ldco_socket *s;
+	uint32_t events;
+};
+
+void ev_free(struct ldco_context *dco);
+/* Watch @fd, the socket of @s, for @events: 0, or -1 with errno set */
+int ev_watch(struct ldco_context *dco, struct ldco_socket *s, int fd,
+	     uint32_t events);
+void ev_unwatch(struct ldco_context *dco, int fd);
+/* Watch @s for writability or stop: 0, or -1 */
+int ev_set_write(struct ldco_socket *s, bool want);
+/* Wake the consumer for a pass */
+void ev_wake(struct ldco_context *dco);
+/* What happened since the last pass: the sockets with events in @out, at
+ * most LDCO_MAX_SOCKETS, and whether the backend has work in *@backend.
+ * How many sockets, or -errno */
+int ev_poll(struct ldco_context *dco, struct ldco_ev *out, bool *backend);
+/* The errno a finished connect on @s ended with, 0 if it connected */
+int ev_connect_err(struct ldco_socket *s);
+/* @dco has a listener */
+void sock_listening(struct ldco_context *dco);
+/* Out of descriptors: refuse one connection pending on @l, if any */
+bool sock_refuse_one(struct ldco_socket *l);
+void sock_set_buffers(int fd, int size);
+/* Until @fd can take more, at most @ms: 0, or -errno */
+int sock_wait_writable(int fd, int ms);
+unsigned int sock_ifindex(const char *ifname);
 
 #ifndef LIBDCO_USERSPACE_ONLY
 struct nl_msg *ldco_nlmsg_create(struct ldco_context *dco, uint8_t cmd);

@@ -21,9 +21,9 @@
  * the library reads its owned sockets (socket.c) and feeds every P_DATA_*
  * packet in via udco_rx(); over TCP its data packets go out on the
  * connection's send queue (ldco_tcp_queue()).  The tun-side TX path and
- * the timers run from ldco_process_events() (epoll fd: tun + 1s timerfd),
- * so all callbacks fire from within ldco_process_events(), as the API
- * promises.
+ * the timers run from ldco_process_events(), so all callbacks fire from
+ * within ldco_process_events(), as the API promises.  The tun, the timer
+ * and the socket drain are the platform's (udco_os.h): udco_linux.c.
  *
  * Intended for platforms without the ovpn module — most notably Android,
  * where the data plane must run in userspace over the fd provided by
@@ -36,43 +36,23 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 #include <arpa/inet.h>
-#include <linux/if_tun.h>
-#include <net/if.h>
-#include <sys/epoll.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <sys/timerfd.h>
 
 #include <openssl/evp.h>
 
-#include "ldco_private.h"
+#include "udco_os.h"
 
 #define UDCO_MAX_PEERS 32
 
 /* DATA_V2 framing (mirrors drivers/net/ovpn/proto.h) */
 #define UDCO_OP_DATA_V2 9
-#define UDCO_OP_SIZE 4
-#define UDCO_PKTID_SIZE 4
-#define UDCO_TAG_SIZE 16
 #define UDCO_NONCE_SIZE 12
-#define UDCO_HDR_SIZE (UDCO_OP_SIZE + UDCO_PKTID_SIZE + UDCO_TAG_SIZE)
-
-/* Tunnel MTU: mirrors the kernel device default, 1500 minus the DATA_V2
- * AEAD header and the worst-case outer encapsulation (UDP/TCP + IPv4/v6).
- */
-#define UDCO_MTU (1500 - (UDCO_HDR_SIZE + 20 + 40))
-
-#define UDCO_MAX_PKT 4096
-/* Cap per process_events() call so one busy tun cannot starve the caller */
-#define UDCO_TX_BURST 256
 
 /* Ask for a rekey once the 32-bit packet-id space gets low.  (The kernel
  * only notifies on outright exhaustion; warning early is strictly safer
@@ -165,9 +145,7 @@ struct udco_route {
 };
 
 struct udco {
-	int tun_fd;
-	int epoll_fd;
-	int timer_fd;
+	struct udco_os *os; /* the tun and the tick */
 	struct udco_peer peers[UDCO_MAX_PEERS];
 	struct udco_route routes[UDCO_MAX_ROUTES];
 };
@@ -668,7 +646,7 @@ static void snat_rx(struct udco_peer *p, uint8_t *pkt, size_t len)
 /* Tun-side TX: route by inner destination, encrypt, send               */
 /* ------------------------------------------------------------------ */
 
-static void udco_tun_tx(struct ldco_context *dco, uint8_t *pkt, size_t len)
+void udco_tun_tx(struct ldco_context *dco, uint8_t *pkt, size_t len)
 {
 	struct udco *u = dco->udco;
 	struct udco_peer *p = NULL;
@@ -817,93 +795,45 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 			return -EXDEV; /* mesh: unroutable source */
 	}
 
-	if (u->tun_fd < 0)
+	if (!udco_os_tun_up(u->os))
 		return -ENODEV; /* no tun attached (yet) */
 
 	snat_rx(p, plain, plen);
 
-	if (write(u->tun_fd, plain, plen) < 0)
-		return -errno;
+	int ret = udco_os_tun_write(u->os, plain, plen);
+
+	if (ret < 0)
+		return ret;
 
 	p->stats.vpn_rx_packets++;
 	p->stats.vpn_rx_bytes += plen;
 	return 0;
 }
 
-/*
- * Batched socket drain + data/control demux (the userspace RX fast path).
- * Reading the socket one datagram per event-loop wakeup is a real
- * throughput limiter; batching with recvmmsg here keeps that hot loop
- * identical and optimal across every consumer.  Data packets are decrypted
- * and delivered to the tun in-library; the rare control packets are handed
- * back to the caller.
- */
-#define UDCO_RX_BATCH 16
-#define UDCO_RX_CAP 1024 /* max datagrams processed per call (fairness) */
-
-int udco_rx_socket(struct ldco_context *dco, int socket_fd,
-		   udco_control_cb on_control, void *user_data)
+void udco_rx_one(struct ldco_context *dco, int socket_fd, uint8_t *pkt,
+		 size_t len, struct sockaddr *src, socklen_t srclen,
+		 udco_control_cb on_control, void *user_data)
 {
-	static uint8_t bufs[UDCO_RX_BATCH][UDCO_MAX_PKT];
-	static struct iovec iov[UDCO_RX_BATCH];
-	static struct mmsghdr msgs[UDCO_RX_BATCH];
-	static struct sockaddr_storage srcs[UDCO_RX_BATCH];
-	int total = 0;
+	if (len < 1)
+		return;
 
-	while (total < UDCO_RX_CAP) {
-		for (int i = 0; i < UDCO_RX_BATCH; i++) {
-			iov[i].iov_base = bufs[i];
-			iov[i].iov_len = sizeof(bufs[i]);
-			memset(&msgs[i].msg_hdr, 0, sizeof(msgs[i].msg_hdr));
-			msgs[i].msg_hdr.msg_iov = &iov[i];
-			msgs[i].msg_hdr.msg_iovlen = 1;
-			msgs[i].msg_hdr.msg_name = &srcs[i];
-			msgs[i].msg_hdr.msg_namelen = sizeof(srcs[i]);
-		}
+	/* data packet (first byte >> 3 is P_DATA_V2/V1) */
+	uint8_t opcode = pkt[0] >> 3;
 
-		int n = recvmmsg(socket_fd, msgs, UDCO_RX_BATCH, MSG_DONTWAIT, NULL);
-
-		if (n < 0)
-			return (errno == EAGAIN || errno == EWOULDBLOCK) ? total
-									 : -errno;
-		if (n == 0)
-			break;
-
-		for (int i = 0; i < n; i++) {
-			uint8_t *pkt = bufs[i];
-			size_t len = msgs[i].msg_len;
-			struct sockaddr *src = (struct sockaddr *)&srcs[i];
-			socklen_t srclen = msgs[i].msg_hdr.msg_namelen;
-
-			if (len < 1)
-				continue;
-
-			/* data packet (first byte >> 3 is P_DATA_V2/V1) */
-			uint8_t opcode = pkt[0] >> 3;
-			if (opcode == UDCO_OP_DATA_V2 || opcode == 6) {
-				if (dco->udco)
-					udco_rx(dco, socket_fd, pkt, len, src,
-						srclen);
-				/* kernel backend: data never surfaces here */
-			} else if (on_control) {
-				on_control(socket_fd, pkt, len, src, srclen,
-					   user_data);
-			}
-		}
-
-		total += n;
-		if (n < UDCO_RX_BATCH)
-			break; /* socket drained */
+	if (opcode == UDCO_OP_DATA_V2 || opcode == 6) {
+		if (dco->udco)
+			udco_rx(dco, socket_fd, pkt, len, src, srclen);
+		/* kernel backend: data never surfaces here */
+	} else if (on_control) {
+		on_control(socket_fd, pkt, len, src, srclen, user_data);
 	}
-
-	return total;
 }
 
 /* ------------------------------------------------------------------ */
 /* Timers: keepalive TX + peer expiry                                   */
 /* ------------------------------------------------------------------ */
 
-static void udco_timer_tick(struct ldco_context *dco)
+void udco_timer_tick(struct ldco_context *dco)
 {
 	struct udco *u = dco->udco;
 	time_t now = now_sec();
@@ -969,47 +899,6 @@ static void udco_timer_tick(struct ldco_context *dco)
 			udco_peer_tx(p, udco_keepalive_msg,
 				     UDCO_KEEPALIVE_SIZE);
 	}
-}
-
-/* ------------------------------------------------------------------ */
-/* Event loop integration                                               */
-/* ------------------------------------------------------------------ */
-
-int udco_get_fd(struct ldco_context *dco)
-{
-	return dco->udco->epoll_fd;
-}
-
-int udco_process_events(struct ldco_context *dco)
-{
-	struct udco *u = dco->udco;
-	struct epoll_event evs[8];
-	int n;
-
-	while ((n = epoll_wait(u->epoll_fd, evs, 8, 0)) > 0) {
-		for (int e = 0; e < n; e++) {
-			if (evs[e].data.fd == u->tun_fd) {
-				uint8_t pkt[UDCO_MAX_PKT];
-				ssize_t len;
-				int burst = 0;
-
-				while (burst++ < UDCO_TX_BURST &&
-				       (len = read(u->tun_fd, pkt,
-						   sizeof(pkt))) > 0)
-					udco_tun_tx(dco, pkt, (size_t)len);
-			} else if (evs[e].data.fd == u->timer_fd) {
-				uint64_t ticks;
-
-				if (read(u->timer_fd, &ticks,
-					 sizeof(ticks)) > 0)
-					udco_timer_tick(dco);
-			}
-		}
-		/* level-triggered: a capped tun burst re-arms by itself */
-		if (n < (int)(sizeof(evs) / sizeof(evs[0])))
-			break;
-	}
-	return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1255,169 +1144,25 @@ int udco_del_key(struct ldco_context *dco, uint32_t peer_id,
 /* Lifecycle                                                            */
 /* ------------------------------------------------------------------ */
 
-/*
- * Externally-supplied tun fd (e.g. Android VpnService.establish()).  When
- * set, udco_init() runs the data plane over it instead of opening
- * /dev/net/tun itself, and the embedder owns interface configuration
- * (addresses/routes/MTU) — udco only reads and writes packets.  Set via
- * ldco_userspace_set_tun_fd() before ldco_new(); consumed (reset to -1) by
- * the next udco_init().  Process-global, like the LIBDCO_BACKEND backend
- * selection: one tunnel engine per process — g_engine tracks the live
- * instance so a tun fd can also be attached (or replaced) while the
- * engine is running, which is how the Android flow works: the fd only
- * exists after VpnService.establish(), i.e. mid-handshake, long after
- * ldco_new().
- */
-static int g_pending_tun_fd = -1;
-static bool g_defer_tun;
-static struct ldco_context *g_engine;
-
-void ldco_userspace_set_tun_fd(int fd)
+struct udco_os *udco_os_of(struct ldco_context *dco)
 {
-	g_pending_tun_fd = fd;
-}
-
-void ldco_userspace_defer_tun(void)
-{
-	g_defer_tun = true;
-}
-
-int ldco_userspace_attach_tun_fd(int fd)
-{
-	if (fd < 0)
-		return -EINVAL;
-
-	if (!g_engine) {
-		/* engine not up yet: queue for udco_init() */
-		g_pending_tun_fd = fd;
-		return 0;
-	}
-
-	struct udco *u = g_engine->udco;
-	int fl = fcntl(fd, F_GETFL, 0);
-
-	if (fl >= 0)
-		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-
-	if (u->tun_fd >= 0) {
-		epoll_ctl(u->epoll_fd, EPOLL_CTL_DEL, u->tun_fd, NULL);
-		close(u->tun_fd);
-	}
-	u->tun_fd = fd;
-
-	struct epoll_event ev = { .events = EPOLLIN, .data.fd = fd };
-
-	if (epoll_ctl(u->epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
-		u->tun_fd = -1;
-		return -errno;
-	}
-	return 0;
-}
-
-/* stop the tun queue instead of tail-dropping when the ring is full
- * (Linux 7.3+, ignored by older kernels)
- */
-#ifndef IFF_BACKPRESSURE
-#define IFF_BACKPRESSURE 0x0080
-#endif
-
-static int tun_open(const char *ifname)
-{
-	struct ifreq ifr;
-	int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
-
-	if (fd < 0)
-		return -errno;
-
-	memset(&ifr, 0, sizeof(ifr));
-	ifr.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_BACKPRESSURE;
-	strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
-	if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
-		int err = -errno;
-
-		close(fd);
-		return err;
-	}
-
-	/* mirror the kernel device's default MTU */
-	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-
-	if (s >= 0) {
-		ifr.ifr_mtu = UDCO_MTU;
-		ioctl(s, SIOCSIFMTU, &ifr);
-		close(s);
-	}
-	return fd;
+	return dco->udco->os;
 }
 
 int udco_init(struct ldco_context *dco)
 {
 	struct udco *u = calloc(1, sizeof(*u));
+	int ret;
 
 	if (!u)
 		return -ENOMEM;
-	u->tun_fd = u->epoll_fd = u->timer_fd = -1;
 	dco->udco = u;
-
-	if (g_pending_tun_fd >= 0) {
-		/* Embedder-provided tun fd (Android VpnService et al.): take
-		 * ownership, leave interface config to the embedder, just
-		 * ensure non-blocking I/O for the read loop.
-		 */
-		u->tun_fd = g_pending_tun_fd;
-		g_pending_tun_fd = -1;
-		int fl = fcntl(u->tun_fd, F_GETFL, 0);
-
-		if (fl >= 0)
-			fcntl(u->tun_fd, F_SETFL, fl | O_NONBLOCK);
-	} else if (g_defer_tun) {
-		/* the embedder will ldco_userspace_attach_tun_fd() later —
-		 * until then the engine runs without a tunnel device
-		 */
-	} else {
-		u->tun_fd = tun_open(dco->ifname);
-		if (u->tun_fd < 0) {
-			fprintf(stderr,
-				"libdco: udco: cannot open tun %s: %s\n",
-				dco->ifname, strerror(-u->tun_fd));
-			goto err;
-		}
+	ret = udco_os_init(dco, &u->os);
+	if (ret < 0) {
+		udco_free(dco);
+		return ret;
 	}
-
-	u->timer_fd = timerfd_create(CLOCK_MONOTONIC,
-				     TFD_NONBLOCK | TFD_CLOEXEC);
-	if (u->timer_fd < 0)
-		goto err;
-
-	struct itimerspec its = {
-		.it_interval = { .tv_sec = 1 },
-		.it_value = { .tv_sec = 1 },
-	};
-
-	if (timerfd_settime(u->timer_fd, 0, &its, NULL) < 0)
-		goto err;
-
-	u->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-	if (u->epoll_fd < 0)
-		goto err;
-
-	struct epoll_event ev = { .events = EPOLLIN };
-
-	if (u->tun_fd >= 0) {
-		ev.data.fd = u->tun_fd;
-		if (epoll_ctl(u->epoll_fd, EPOLL_CTL_ADD, u->tun_fd, &ev) < 0)
-			goto err;
-	}
-	ev.data.fd = u->timer_fd;
-	if (epoll_ctl(u->epoll_fd, EPOLL_CTL_ADD, u->timer_fd, &ev) < 0)
-		goto err;
-
-	g_engine = dco;
 	return 0;
-
-err:
-	udco_free(dco);
-	return -errno;
 }
 
 void udco_free(struct ldco_context *dco)
@@ -1432,14 +1177,7 @@ void udco_free(struct ldco_context *dco)
 			key_clear(&u->peers[i].keys[1]);
 		}
 	}
-	if (u->epoll_fd >= 0)
-		close(u->epoll_fd);
-	if (u->timer_fd >= 0)
-		close(u->timer_fd);
-	if (u->tun_fd >= 0)
-		close(u->tun_fd); /* the tun device vanishes with the fd */
-	if (g_engine == dco)
-		g_engine = NULL;
+	udco_os_free(dco, u->os);
 	free(u);
 	dco->udco = NULL;
 }

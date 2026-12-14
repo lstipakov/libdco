@@ -9,10 +9,10 @@
  * its sockets itself (a driver that sends from kernel mode, as on Windows)
  * can slot in without the consumer noticing.
  *
- * Every owned socket, the backend's own descriptor (the netlink socket, or
- * udco's epoll set) and an eventfd sit in one epoll set, ev_fd, which
- * ldco_get_fd() returns.  ldco_process_events() runs one pass over it:
- * backend events go to the backend; a readable UDP socket is drained
+ * Every owned socket and the backend's own descriptor (the netlink socket,
+ * or udco's epoll set) are watched together, in one epoll set on Linux
+ * (socket_linux.c).  ldco_process_events() runs one pass over what they
+ * report: backend events go to the backend; a readable UDP socket is drained
  * through udco_rx_socket(), which decrypts data packets itself (userspace
  * backend) and hands control packets to the consumer's control_rx
  * callback; a listener accepts; a TCP connection finishes its connect,
@@ -21,8 +21,8 @@
  * Over TCP every packet carries the 2-byte length prefix.  The
  * library frames and deframes it and keeps one send queue per
  * connection, shared with udco's data packets.  A dead connection is
- * reported once through socket_closed at the end of a pass; the eventfd
- * wakes the consumer when one dies outside a pass.
+ * reported once through socket_closed at the end of a pass, and the
+ * consumer is woken when one dies outside a pass.
  *
  * A callback may close a socket, including the one being drained.  Its fd
  * stays open until the pass ends, so a stale epoll event or a later socket
@@ -35,25 +35,16 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
-#include <fcntl.h>
-#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "ldco_private.h"
-
-/* epoll user data: the backend, the eventfd, and i + EV_SOCK for socks[i] */
-#define EV_BACKEND 0
-#define EV_NOTIFY 1
-#define EV_SOCK 2
 
 /* Largest packet a 2-byte length prefix can describe */
 #define TCP_MAX_PKT 0xffff
@@ -77,35 +68,6 @@ static bool is_data(const uint8_t *pkt)
 	return op == OP_DATA_V2 || op == OP_DATA_V1;
 }
 
-int ldco_events_init(struct ldco_context *dco, int backend_fd)
-{
-	struct epoll_event ev = { .events = EPOLLIN, .data.u64 = EV_BACKEND };
-	int err;
-
-	dco->notify_fd = -1;
-	dco->ev_fd = epoll_create1(EPOLL_CLOEXEC);
-	if (dco->ev_fd < 0)
-		return -errno;
-	if (epoll_ctl(dco->ev_fd, EPOLL_CTL_ADD, backend_fd, &ev) < 0)
-		goto err;
-
-	dco->notify_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-	if (dco->notify_fd < 0)
-		goto err;
-	ev.data.u64 = EV_NOTIFY;
-	if (epoll_ctl(dco->ev_fd, EPOLL_CTL_ADD, dco->notify_fd, &ev) < 0)
-		goto err;
-	return 0;
-
-err:
-	err = -errno;
-	if (dco->notify_fd >= 0)
-		close(dco->notify_fd);
-	close(dco->ev_fd);
-	dco->notify_fd = dco->ev_fd = -1;
-	return err;
-}
-
 static void sock_release(struct ldco_socket *s)
 {
 	if (s->fd >= 0)
@@ -121,13 +83,7 @@ void ldco_events_free(struct ldco_context *dco)
 	for (int i = 0; i < LDCO_MAX_SOCKETS; i++)
 		if (dco->socks[i].used)
 			sock_release(&dco->socks[i]);
-	if (dco->notify_fd >= 0)
-		close(dco->notify_fd);
-	if (dco->ev_fd >= 0)
-		close(dco->ev_fd);
-	if (dco->spare_fd >= 0)
-		close(dco->spare_fd);
-	dco->notify_fd = dco->ev_fd = dco->spare_fd = -1;
+	ev_free(dco);
 	free(dco->peer_socks);
 	dco->peer_socks = NULL;
 	dco->n_peer_socks = dco->cap_peer_socks = 0;
@@ -192,14 +148,9 @@ static struct ldco_socket *sock_alloc(struct ldco_context *dco)
 static int sock_setup(struct ldco_context *dco, struct ldco_socket *s, int fd,
 		      enum ldco_sock_kind kind, int family, uint32_t events)
 {
-	struct epoll_event ev = {
-		.events = events,
-		.data.u64 = (uint64_t)(s - dco->socks) + EV_SOCK,
-	};
-
 	memset(s, 0, sizeof(*s));
 	s->fd = -1;
-	if (epoll_ctl(dco->ev_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+	if (ev_watch(dco, s, fd, events) < 0) {
 		int err = errno;
 
 		close(fd);
@@ -240,32 +191,22 @@ static void tcp_kill(struct ldco_socket *s, int err)
 	s->dead = true;
 	s->dead_err = err;
 	s->connecting = false;
-	epoll_ctl(dco->ev_fd, EPOLL_CTL_DEL, s->fd, NULL);
+	ev_unwatch(dco, s->fd);
 	free(s->txbuf);
 	s->txbuf = NULL;
 	s->txcap = s->txoff = s->txlen = 0;
-	if (!dco->in_events) {
-		uint64_t one = 1;
-
-		/* wake the consumer: the report goes out on the next pass */
-		if (write(dco->notify_fd, &one, sizeof(one)) < 0) {
-			/* the counter is saturated: a wakeup is pending */
-		}
-	}
+	if (!dco->in_events)
+		ev_wake(dco); /* the report goes out on the next pass */
 }
 
 /* Watch for writability while connecting or while bytes are queued */
 static void tcp_update_events(struct ldco_socket *s)
 {
 	bool want = s->connecting || s->txoff < s->txlen;
-	struct epoll_event ev = {
-		.events = EPOLLIN | (want ? EPOLLOUT : 0),
-		.data.u64 = (uint64_t)(s - s->dco->socks) + EV_SOCK,
-	};
 
 	if (s->dead || want == s->want_write)
 		return;
-	if (epoll_ctl(s->dco->ev_fd, EPOLL_CTL_MOD, s->fd, &ev) == 0)
+	if (ev_set_write(s, want) == 0)
 		s->want_write = want;
 }
 
@@ -355,11 +296,8 @@ int ldco_tcp_queue(struct ldco_socket *s, const uint8_t *pkt, size_t len)
 /* The non-blocking connect() finished, one way or the other */
 static void tcp_connected(struct ldco_socket *s)
 {
-	int err = 0;
-	socklen_t el = sizeof(err);
+	int err = ev_connect_err(s);
 
-	if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &el) < 0)
-		err = errno;
 	if (err) {
 		tcp_kill(s, -err);
 		return;
@@ -485,33 +423,6 @@ static struct ldco_socket *tcp_adopt(struct ldco_context *dco, int fd,
 	return s;
 }
 
-static void spare_open(struct ldco_context *dco)
-{
-	if (dco->spare_fd < 0)
-		dco->spare_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-}
-
-/*
- * Out of descriptors: accept a pending connection on the spare's number
- * and close it, or the listener stays readable and the loop spins
- */
-static bool tcp_refuse_one(struct ldco_socket *l)
-{
-	struct ldco_context *dco = l->dco;
-	int fd;
-
-	spare_open(dco);
-	if (dco->spare_fd < 0)
-		return false;
-	close(dco->spare_fd);
-	fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
-	if (fd >= 0)
-		close(fd);
-	dco->spare_fd = -1;
-	spare_open(dco);
-	return fd >= 0;
-}
-
 /* Accept every pending connection on listener @l */
 static void tcp_accept_all(struct ldco_socket *l)
 {
@@ -527,7 +438,7 @@ static void tcp_accept_all(struct ldco_socket *l)
 			if (errno == EINTR || errno == ECONNABORTED)
 				continue;
 			if ((errno == EMFILE || errno == ENFILE) &&
-			    tcp_refuse_one(l))
+			    sock_refuse_one(l))
 				continue;
 			return; /* drained */
 		}
@@ -604,7 +515,8 @@ static void sock_control(int socket_fd, const uint8_t *pkt, size_t len,
 int ldco_events_run(struct ldco_context *dco,
 		    int (*backend_process)(struct ldco_context *dco))
 {
-	struct epoll_event evs[LDCO_MAX_SOCKETS + EV_SOCK];
+	struct ldco_ev evs[LDCO_MAX_SOCKETS];
+	bool backend = false;
 	int ret = 0;
 	int n;
 
@@ -614,31 +526,19 @@ int ldco_events_run(struct ldco_context *dco,
 	if (dco->in_events)
 		return -EBUSY;
 
-	n = epoll_wait(dco->ev_fd, evs, LDCO_MAX_SOCKETS + EV_SOCK, 0);
+	n = ev_poll(dco, evs, &backend);
 	if (n < 0)
-		return errno == EINTR ? 0 : -errno;
+		return n;
 
 	dco->in_events = true;
+	if (backend) {
+		int r = backend_process(dco);
+
+		if (r < 0)
+			ret = r;
+	}
 	for (int i = 0; i < n; i++) {
-		uint64_t id = evs[i].data.u64;
-
-		if (id == EV_BACKEND) {
-			int r = backend_process(dco);
-
-			if (r < 0)
-				ret = r;
-			continue;
-		}
-		if (id == EV_NOTIFY) {
-			uint64_t count;
-
-			if (read(dco->notify_fd, &count, sizeof(count)) < 0) {
-				/* nothing pending: another pass took it */
-			}
-			continue;
-		}
-
-		struct ldco_socket *s = &dco->socks[id - EV_SOCK];
+		struct ldco_socket *s = evs[i].s;
 
 		if (!s->used || s->closing)
 			continue;
@@ -671,17 +571,6 @@ int ldco_events_run(struct ldco_context *dco,
 /* ------------------------------------------------------------------ */
 /* Public API                                                           */
 /* ------------------------------------------------------------------ */
-
-static void sock_set_buffers(int fd, int size)
-{
-	if (size <= 0)
-		return;
-	/* SO_*BUFFORCE bypasses net.core.*mem_max with CAP_NET_ADMIN */
-	if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof(size)) < 0)
-		setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
-	if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &size, sizeof(size)) < 0)
-		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
-}
 
 /*
  * A @type socket bound to @port on all addresses: dual-stack IPv6, or IPv4
@@ -773,7 +662,7 @@ ldco_socket_t *ldco_tcp_listen(ldco_context_t *dco, uint16_t port)
 	}
 	if (sock_setup(dco, s, fd, LDCO_SOCK_TCP_LISTEN, family, EPOLLIN) < 0)
 		return NULL;
-	spare_open(dco);
+	sock_listening(dco);
 	return s;
 }
 
@@ -807,7 +696,7 @@ ldco_socket_t *ldco_tcp_connect(ldco_context_t *dco, const struct sockaddr *dst,
 	} else if (errno != EINPROGRESS) {
 		int err = errno;
 
-		epoll_ctl(dco->ev_fd, EPOLL_CTL_DEL, fd, NULL);
+		ev_unwatch(dco, fd);
 		sock_release(s);
 		errno = err;
 		return NULL;
@@ -833,17 +722,12 @@ int ldco_socket_close(ldco_context_t *dco, ldco_socket_t *s)
 	if (s->peers)
 		return -EBUSY;
 	if (!s->dead)
-		epoll_ctl(dco->ev_fd, EPOLL_CTL_DEL, s->fd, NULL);
+		ev_unwatch(dco, s->fd);
 	if (dco->in_events)
 		s->closing = true; /* released when the event pass ends */
 	else
 		sock_release(s);
 	return 0;
-}
-
-ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco)
-{
-	return ldco_get_fd(dco);
 }
 
 const char *ldco_get_ifname(ldco_context_t *dco)
@@ -860,7 +744,7 @@ unsigned int ldco_get_ifindex(ldco_context_t *dco)
 	if (dco->ifindex)
 		return dco->ifindex;
 #endif
-	return if_nametoindex(dco->ifname);
+	return sock_ifindex(dco->ifname);
 }
 
 int ldco_socket_family(const ldco_socket_t *s)
@@ -918,12 +802,13 @@ static int tcp_drain(struct ldco_socket *s, int ms)
 
 		clock_gettime(CLOCK_MONOTONIC, &ts);
 		long left = end - (ts.tv_sec * 1000L + ts.tv_nsec / 1000000);
-		struct pollfd pfd = { .fd = s->fd, .events = POLLOUT };
 
 		if (left <= 0)
 			return -ETIMEDOUT;
-		if (poll(&pfd, 1, (int)left) < 0 && errno != EINTR)
-			return -errno;
+		int r = sock_wait_writable(s->fd, (int)left);
+
+		if (r < 0)
+			return r;
 	}
 }
 

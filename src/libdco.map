@@ -1,0 +1,5 @@
+/* Only the public API, include/libdco.h: the rest is internal */
+{
+	global: ldco_*;
+	local: *;
+};

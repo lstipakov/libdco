@@ -40,9 +40,13 @@ else
         crypto_deps = [dependency('libcrypto', required : true)]
     endif
 
-    sources = ['src/dco.c', 'src/udco.c', 'src/socket.c']
+    sources = ['src/dco.c', 'src/udco.c', 'src/socket.c', 'src/udco_linux.c',
+               'src/socket_linux.c']
     deps     = [libnl, libnl_genl] + crypto_deps
-    lib_args = {}
+    # export the API only, not socket.c's or udco's internals
+    lib_args = {'link_args'    : ['-Wl,--version-script=' +
+                                  meson.current_source_dir() / 'src/libdco.map'],
+                'link_depends' : 'src/libdco.map'}
 endif
 
 libdco = library('dco',
