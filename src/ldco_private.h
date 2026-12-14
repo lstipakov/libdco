@@ -2,8 +2,9 @@
 #ifndef LDCO_PRIVATE_H
 #define LDCO_PRIVATE_H
 
-#include <net/if.h>
 #include <stdbool.h>
+
+#include "ldco_os.h"
 
 /*
  * LIBDCO_USERSPACE_ONLY builds the library without the kernel/netlink
@@ -101,6 +102,10 @@ struct ldco_socket {
 	bool dead_reported; /* socket_closed has fired */
 	int dead_err; /* for socket_closed: 0 or a negative errno */
 	bool want_write; /* EPOLLOUT armed: queued bytes await the socket */
+#ifdef _WIN32
+	int connect_err; /* the connect's outcome, from FD_CONNECT */
+	bool rx_more; /* the read budget ran out: read again next pass */
+#endif
 	struct sockaddr_storage remote;
 	socklen_t remote_len;
 	/* RX: the stream is gathered here and cut into whole packets */
@@ -163,6 +168,13 @@ struct ldco_context {
 	 * with when out of descriptors
 	 */
 	int spare_fd;
+#ifdef _WIN32
+	/* Windows: no epoll.  Every owned socket (WSAEventSelect), the
+	 * backend and a dead TCP connection set this manual-reset event,
+	 * which ldco_get_wait_handle() returns
+	 */
+	HANDLE ev;
+#endif
 	bool in_events; /* inside ldco_events_run(): defer socket frees */
 	struct ldco_socket socks[LDCO_MAX_SOCKETS];
 	struct ldco_peer_sock *peer_socks; /* unordered */

@@ -36,20 +36,18 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <linux/if_tun.h>
-#include <net/if.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
-#include <sys/socket.h>
 #include <sys/timerfd.h>
+#endif
 
 #include <openssl/evp.h>
 
@@ -165,9 +163,15 @@ struct udco_route {
 };
 
 struct udco {
+#ifdef _WIN32
+	/* The timer ticks by setting the context's event (dco->ev) */
+	PTP_TIMER timer;
+	int64_t next_tick; /* ms, os_now_ms() */
+#else
 	int tun_fd;
 	int epoll_fd;
 	int timer_fd;
+#endif
 	struct udco_peer peers[UDCO_MAX_PEERS];
 	struct udco_route routes[UDCO_MAX_ROUTES];
 };
@@ -204,10 +208,7 @@ static void put_be16(uint8_t *p, uint16_t v)
 /* Seconds since boot, suspend included; immune to wall-clock steps */
 static time_t now_sec(void)
 {
-	struct timespec ts;
-
-	clock_gettime(CLOCK_BOOTTIME, &ts);
-	return ts.tv_sec;
+	return (time_t)(os_now_ms() / 1000);
 }
 
 static struct udco_peer *peer_by_id(struct udco *u, uint32_t peer_id)
@@ -553,9 +554,9 @@ static int udco_peer_tx(struct udco_peer *p, const uint8_t *payload,
 		if (ldco_tcp_queue(p->sock, out, outlen) < 0)
 			return -ENOBUFS;
 	} else {
-		ssize_t n = sendto(p->sockfd, out, outlen, 0,
-				   (const struct sockaddr *)&p->remote,
-				   p->remote_len);
+		ssize_t n = os_sendto(p->sockfd, p->sock->family, out, outlen,
+				      (const struct sockaddr *)&p->remote,
+				      p->remote_len);
 
 		if (n < 0)
 			return -errno;
@@ -668,6 +669,30 @@ static void snat_rx(struct udco_peer *p, uint8_t *pkt, size_t len)
 /* Tun device I/O                                                       */
 /* ------------------------------------------------------------------ */
 
+#ifdef _WIN32
+/* No tun on Windows yet */
+static bool tun_attached(const struct udco *u)
+{
+	(void)u;
+	return false;
+}
+
+static int tun_write(struct udco *u, const uint8_t *pkt, size_t len)
+{
+	(void)u;
+	(void)pkt;
+	(void)len;
+	return -ENODEV;
+}
+
+static size_t tun_read(struct udco *u, uint8_t *buf, size_t cap)
+{
+	(void)u;
+	(void)buf;
+	(void)cap;
+	return 0;
+}
+#else
 static bool tun_attached(const struct udco *u)
 {
 	return u->tun_fd >= 0;
@@ -686,6 +711,7 @@ static size_t tun_read(struct udco *u, uint8_t *buf, size_t cap)
 
 	return n > 0 ? (size_t)n : 0;
 }
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Tun-side TX: route by inner destination, encrypt, send               */
@@ -866,6 +892,55 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 #define UDCO_RX_BATCH 16
 #define UDCO_RX_CAP 1024 /* max datagrams processed per call (fairness) */
 
+/* One datagram drained off a socket: decrypt data, hand control back */
+static void rx_one(struct ldco_context *dco, int socket_fd, uint8_t *pkt,
+		   size_t len, struct sockaddr *src, socklen_t srclen,
+		   udco_control_cb on_control, void *user_data)
+{
+	if (len < 1)
+		return;
+
+	/* data packet (first byte >> 3 is P_DATA_V2/V1) */
+	uint8_t opcode = pkt[0] >> 3;
+
+	if (opcode == UDCO_OP_DATA_V2 || opcode == 6) {
+		if (dco->udco)
+			udco_rx(dco, socket_fd, pkt, len, src, srclen);
+		/* kernel backend: data never surfaces here */
+	} else if (on_control) {
+		on_control(socket_fd, pkt, len, src, srclen, user_data);
+	}
+}
+
+#ifdef _WIN32
+/* Winsock has no recvmmsg(): one datagram at a time */
+int udco_rx_socket(struct ldco_context *dco, int socket_fd,
+		   udco_control_cb on_control, void *user_data)
+{
+	static uint8_t buf[UDCO_MAX_PKT];
+	int total = 0;
+
+	while (total < UDCO_RX_CAP) {
+		struct sockaddr_storage src;
+		socklen_t srclen = sizeof(src);
+		ssize_t n = os_recvfrom(socket_fd, buf, sizeof(buf),
+					(struct sockaddr *)&src, &srclen);
+
+		if (n < 0) {
+			/* a datagram larger than buf: dropped, go on */
+			if (errno == EMSGSIZE) {
+				total++;
+				continue;
+			}
+			return errno == EWOULDBLOCK ? total : -errno;
+		}
+		rx_one(dco, socket_fd, buf, (size_t)n, (struct sockaddr *)&src,
+		       srclen, on_control, user_data);
+		total++;
+	}
+	return total;
+}
+#else
 int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 		   udco_control_cb on_control, void *user_data)
 {
@@ -894,27 +969,11 @@ int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 		if (n == 0)
 			break;
 
-		for (int i = 0; i < n; i++) {
-			uint8_t *pkt = bufs[i];
-			size_t len = msgs[i].msg_len;
-			struct sockaddr *src = (struct sockaddr *)&srcs[i];
-			socklen_t srclen = msgs[i].msg_hdr.msg_namelen;
-
-			if (len < 1)
-				continue;
-
-			/* data packet (first byte >> 3 is P_DATA_V2/V1) */
-			uint8_t opcode = pkt[0] >> 3;
-			if (opcode == UDCO_OP_DATA_V2 || opcode == 6) {
-				if (dco->udco)
-					udco_rx(dco, socket_fd, pkt, len, src,
-						srclen);
-				/* kernel backend: data never surfaces here */
-			} else if (on_control) {
-				on_control(socket_fd, pkt, len, src, srclen,
-					   user_data);
-			}
-		}
+		for (int i = 0; i < n; i++)
+			rx_one(dco, socket_fd, bufs[i], msgs[i].msg_len,
+			       (struct sockaddr *)&srcs[i],
+			       msgs[i].msg_hdr.msg_namelen, on_control,
+			       user_data);
 
 		total += n;
 		if (n < UDCO_RX_BATCH)
@@ -923,6 +982,7 @@ int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 
 	return total;
 }
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Timers: keepalive TX + peer expiry                                   */
@@ -1000,6 +1060,37 @@ static void udco_timer_tick(struct ldco_context *dco)
 /* Event loop integration                                               */
 /* ------------------------------------------------------------------ */
 
+#ifdef _WIN32
+int udco_get_fd(struct ldco_context *dco)
+{
+	(void)dco;
+	return -1; /* the backend sets dco->ev instead */
+}
+
+int udco_process_events(struct ldco_context *dco)
+{
+	struct udco *u = dco->udco;
+	int64_t now = os_now_ms();
+	uint8_t pkt[UDCO_MAX_PKT];
+	size_t len;
+	int burst = 0;
+
+	while (burst++ < UDCO_TX_BURST &&
+	       (len = tun_read(u, pkt, sizeof(pkt))) > 0)
+		udco_tun_tx(dco, pkt, len);
+	/* a burst left more: come back */
+	if (burst > UDCO_TX_BURST)
+		SetEvent(dco->ev);
+
+	if (now >= u->next_tick) {
+		/* after a sleep, tick once, not once per missed second */
+		u->next_tick = now - u->next_tick > 1000 ? now + 1000 :
+							   u->next_tick + 1000;
+		udco_timer_tick(dco);
+	}
+	return 0;
+}
+#else
 int udco_get_fd(struct ldco_context *dco)
 {
 	return dco->udco->epoll_fd;
@@ -1035,6 +1126,7 @@ int udco_process_events(struct ldco_context *dco)
 	}
 	return 0;
 }
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Peer management                                                      */
@@ -1292,6 +1384,77 @@ int udco_del_key(struct ldco_context *dco, uint32_t peer_id,
  * exists after VpnService.establish(), i.e. mid-handshake, long after
  * ldco_new().
  */
+#ifdef _WIN32
+/* Windows has no tun fd */
+void ldco_userspace_set_tun_fd(int fd)
+{
+	(void)fd;
+}
+
+void ldco_userspace_defer_tun(void)
+{
+}
+
+int ldco_userspace_attach_tun_fd(int fd)
+{
+	(void)fd;
+	return -EOPNOTSUPP;
+}
+
+static VOID CALLBACK timer_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx,
+			      PTP_TIMER timer)
+{
+	(void)inst;
+	(void)timer;
+	SetEvent(ctx);
+}
+
+/* dco->ev is up: ldco_events_init() runs first on Windows */
+int udco_init(struct ldco_context *dco)
+{
+	struct udco *u = calloc(1, sizeof(*u));
+	FILETIME due;
+	ULARGE_INTEGER t;
+
+	if (!u)
+		return -ENOMEM;
+	dco->udco = u;
+
+	u->timer = CreateThreadpoolTimer(timer_cb, dco->ev, NULL);
+	if (!u->timer) {
+		udco_free(dco);
+		return -ENOMEM;
+	}
+	/* negative: relative, in 100 ns */
+	t.QuadPart = (ULONGLONG)-10000000LL;
+	due.dwLowDateTime = t.LowPart;
+	due.dwHighDateTime = t.HighPart;
+	u->next_tick = os_now_ms() + 1000;
+	SetThreadpoolTimer(u->timer, &due, 1000, 0);
+	return 0;
+}
+
+void udco_free(struct ldco_context *dco)
+{
+	struct udco *u = dco->udco;
+
+	if (!u)
+		return;
+	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
+		if (u->peers[i].used) {
+			key_clear(&u->peers[i].keys[0]);
+			key_clear(&u->peers[i].keys[1]);
+		}
+	}
+	if (u->timer) {
+		SetThreadpoolTimer(u->timer, NULL, 0, 0);
+		WaitForThreadpoolTimerCallbacks(u->timer, TRUE);
+		CloseThreadpoolTimer(u->timer);
+	}
+	free(u);
+	dco->udco = NULL;
+}
+#else
 static int g_pending_tun_fd = -1;
 static bool g_defer_tun;
 static struct ldco_context *g_engine;
@@ -1467,3 +1630,4 @@ void udco_free(struct ldco_context *dco)
 	free(u);
 	dco->udco = NULL;
 }
+#endif

@@ -15,6 +15,7 @@
 #error "dco_userspace_only.c is only part of LIBDCO_USERSPACE_ONLY builds"
 #endif
 
+#define _GNU_SOURCE /* accept4() */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,22 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	dco->user_data = user_data;
 	if (cbs)
 		dco->cbs = *cbs;
+#ifdef _WIN32
+	/* udco signals the event ldco_events_init() creates */
+	ret = ldco_events_init(dco, -1);
+	if (ret < 0) {
+		free(dco);
+		errno = -ret;
+		return NULL;
+	}
+	ret = udco_init(dco);
+	if (ret < 0) {
+		ldco_events_free(dco);
+		free(dco);
+		errno = -ret;
+		return NULL;
+	}
+#else
 	ret = udco_init(dco);
 	if (ret < 0) {
 		free(dco);
@@ -54,6 +71,7 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 		errno = -ret;
 		return NULL;
 	}
+#endif
 	return dco;
 }
 
@@ -61,8 +79,13 @@ void ldco_free(ldco_context_t *dco)
 {
 	if (!dco)
 		return;
+#ifdef _WIN32
+	udco_free(dco); /* its timer sets dco->ev: stop it first */
+	ldco_events_free(dco);
+#else
 	ldco_events_free(dco); /* owned sockets, before the backend goes */
 	udco_free(dco);
+#endif
 	free(dco);
 }
 
