@@ -14,13 +14,8 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
-#include <fcntl.h>
-#include <net/if.h>
 #include <poll.h>
-#include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "ldco_private.h"
 
@@ -95,6 +90,11 @@ int ev_set_write(struct ldco_socket *s, bool want)
 	return epoll_ctl(s->dco->ev_fd, EPOLL_CTL_MOD, s->fd, &ev);
 }
 
+void ev_read_more(struct ldco_socket *s)
+{
+	(void)s; /* level-triggered: epoll reports the rest next pass */
+}
+
 void ev_wake(struct ldco_context *dco)
 {
 	uint64_t one = 1;
@@ -136,7 +136,7 @@ int ev_connect_err(struct ldco_socket *s)
 	int err = 0;
 	socklen_t el = sizeof(err);
 
-	if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &el) < 0)
+	if (os_getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &el) < 0)
 		err = errno;
 	return err;
 }
@@ -176,6 +176,12 @@ bool sock_refuse_one(struct ldco_socket *l)
 	dco->spare_fd = -1;
 	spare_open(dco);
 	return fd >= 0;
+}
+
+void sock_udp_setup(struct ldco_context *dco, int fd)
+{
+	(void)dco;
+	(void)fd;
 }
 
 void sock_set_buffers(int fd, int size)

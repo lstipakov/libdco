@@ -2,8 +2,9 @@
 #ifndef LDCO_PRIVATE_H
 #define LDCO_PRIVATE_H
 
-#include <net/if.h>
 #include <stdbool.h>
+
+#include "ldco_os.h"
 
 /*
  * LIBDCO_USERSPACE_ONLY builds the library without the kernel/netlink
@@ -101,6 +102,10 @@ struct ldco_socket {
 	bool dead_reported; /* socket_closed has fired */
 	int dead_err; /* for socket_closed: 0 or a negative errno */
 	bool want_write; /* EPOLLOUT armed: queued bytes await the socket */
+#ifdef _WIN32
+	int connect_err; /* the connect's outcome, from FD_CONNECT */
+	bool rx_more; /* the read budget ran out: read again next pass */
+#endif
 	struct sockaddr_storage remote;
 	socklen_t remote_len;
 	/* RX: the stream is gathered here and cut into whole packets */
@@ -163,6 +168,13 @@ struct ldco_context {
 	 * with when out of descriptors
 	 */
 	int spare_fd;
+#ifdef _WIN32
+	/* Windows: no epoll.  Every owned socket (WSAEventSelect), the
+	 * backend and a dead TCP connection set this manual-reset event,
+	 * which ldco_get_wait_handle() returns
+	 */
+	HANDLE ev;
+#endif
 	bool in_events; /* inside ldco_events_run(): defer socket frees */
 	struct ldco_socket socks[LDCO_MAX_SOCKETS];
 	struct ldco_peer_sock *peer_socks; /* unordered */
@@ -193,8 +205,8 @@ int ldco_events_run(struct ldco_context *dco,
 		    int (*backend_process)(struct ldco_context *dco));
 
 /*
- * socket.c's platform half (socket_linux.c).  Socket events are in epoll's
- * bits.
+ * socket.c's platform half (socket_linux.c, socket_win.c).  Socket
+ * events are in epoll's bits everywhere.
  */
 struct ldco_ev {
 	struct ldco_socket *s;
@@ -210,6 +222,8 @@ void ev_unwatch(struct ldco_context *dco, int fd);
 int ev_set_write(struct ldco_socket *s, bool want);
 /* Wake the consumer for a pass */
 void ev_wake(struct ldco_context *dco);
+/* @s has more to read than the pass's budget took */
+void ev_read_more(struct ldco_socket *s);
 /* What happened since the last pass: the sockets with events in @out, at
  * most LDCO_MAX_SOCKETS, and whether the backend has work in *@backend.
  * How many sockets, or -errno */
@@ -221,6 +235,8 @@ void sock_listening(struct ldco_context *dco);
 /* Out of descriptors: refuse one connection pending on @l, if any */
 bool sock_refuse_one(struct ldco_socket *l);
 void sock_set_buffers(int fd, int size);
+/* A new UDP socket of @dco */
+void sock_udp_setup(struct ldco_context *dco, int fd);
 /* Until @fd can take more, at most @ms: 0, or -errno */
 int sock_wait_writable(int fd, int ms);
 unsigned int sock_ifindex(const char *ifname);

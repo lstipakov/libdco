@@ -23,7 +23,8 @@
  * connection's send queue (ldco_tcp_queue()).  The tun-side TX path and
  * the timers run from ldco_process_events(), so all callbacks fire from
  * within ldco_process_events(), as the API promises.  The tun, the timer
- * and the socket drain are the platform's (udco_os.h): udco_linux.c.
+ * and the socket drain are the platform's (udco_os.h): udco_linux.c and
+ * udco_win.c.
  *
  * Intended for platforms without the ovpn module — most notably Android,
  * where the data plane must run in userspace over the fd provided by
@@ -40,9 +41,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-#include <arpa/inet.h>
-#include <sys/socket.h>
 
 #include <openssl/evp.h>
 
@@ -182,10 +180,7 @@ static void put_be16(uint8_t *p, uint16_t v)
 /* Seconds since boot, suspend included; immune to wall-clock steps */
 static time_t now_sec(void)
 {
-	struct timespec ts;
-
-	clock_gettime(CLOCK_BOOTTIME, &ts);
-	return ts.tv_sec;
+	return (time_t)(os_now_ms() / 1000);
 }
 
 static struct udco_peer *peer_by_id(struct udco *u, uint32_t peer_id)
@@ -531,9 +526,9 @@ static int udco_peer_tx(struct udco_peer *p, const uint8_t *payload,
 		if (ldco_tcp_queue(p->sock, out, outlen) < 0)
 			return -ENOBUFS;
 	} else {
-		ssize_t n = sendto(p->sockfd, out, outlen, 0,
-				   (const struct sockaddr *)&p->remote,
-				   p->remote_len);
+		ssize_t n = os_sendto(p->sockfd, p->sock->family, out, outlen,
+				      (const struct sockaddr *)&p->remote,
+				      p->remote_len);
 
 		if (n < 0)
 			return -errno;

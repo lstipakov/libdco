@@ -10,9 +10,10 @@
  * can slot in without the consumer noticing.
  *
  * Every owned socket and the backend's own descriptor (the netlink socket,
- * or udco's epoll set) are watched together, in one epoll set on Linux
- * (socket_linux.c).  ldco_process_events() runs one pass over what they
- * report: backend events go to the backend; a readable UDP socket is drained
+ * or udco's epoll set) are watched together: in one epoll set on Linux
+ * (socket_linux.c), through one event on Windows (socket_win.c).
+ * ldco_process_events() runs one pass over what they report: backend
+ * events go to the backend; a readable UDP socket is drained
  * through udco_rx_socket(), which decrypts data packets itself (userspace
  * backend) and hands control packets to the consumer's control_rx
  * callback; a listener accepts; a TCP connection finishes its connect,
@@ -35,14 +36,8 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
-#include <sys/socket.h>
-#include <time.h>
-#include <unistd.h>
 
 #include "ldco_private.h"
 
@@ -71,7 +66,7 @@ static bool is_data(const uint8_t *pkt)
 static void sock_release(struct ldco_socket *s)
 {
 	if (s->fd >= 0)
-		close(s->fd);
+		os_close(s->fd);
 	free(s->rxbuf);
 	free(s->txbuf);
 	memset(s, 0, sizeof(*s));
@@ -153,7 +148,7 @@ static int sock_setup(struct ldco_context *dco, struct ldco_socket *s, int fd,
 	if (ev_watch(dco, s, fd, events) < 0) {
 		int err = errno;
 
-		close(fd);
+		os_close(fd);
 		errno = err;
 		return -1;
 	}
@@ -178,7 +173,7 @@ static void tcp_set_nodelay(int fd)
 {
 	int one = 1;
 
-	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	os_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
 /* The connection is gone: stop watching it; socket_closed reports it */
@@ -219,9 +214,8 @@ static int tcp_flush(struct ldco_socket *s)
 		return 0;
 
 	while (s->txoff < s->txlen) {
-		ssize_t n = send(s->fd, s->txbuf + s->txoff,
-				 s->txlen - s->txoff,
-				 MSG_NOSIGNAL | MSG_DONTWAIT);
+		ssize_t n = os_send(s->fd, s->txbuf + s->txoff,
+				    s->txlen - s->txoff);
 
 		if (n > 0) {
 			s->txoff += (size_t)n;
@@ -355,8 +349,8 @@ static void tcp_read(struct ldco_socket *s)
 	}
 	/* level-triggered: a socket left readable comes back next pass */
 	for (size_t total = 0; total < TCP_RX_BUDGET;) {
-		ssize_t n = recv(s->fd, s->rxbuf + s->rxlen, tcp_read_size(s),
-				 MSG_DONTWAIT);
+		ssize_t n = os_recv(s->fd, s->rxbuf + s->rxlen,
+				    tcp_read_size(s));
 
 		if (n == 0) {
 			tcp_kill(s, 0); /* the remote end closed it */
@@ -395,6 +389,7 @@ static void tcp_read(struct ldco_socket *s)
 			s->rxlen -= off;
 		}
 	}
+	ev_read_more(s);
 }
 
 /*
@@ -408,7 +403,7 @@ static struct ldco_socket *tcp_adopt(struct ldco_context *dco, int fd,
 	struct ldco_socket *s = sock_alloc(dco);
 
 	if (!s) {
-		close(fd);
+		os_close(fd);
 		return NULL;
 	}
 	tcp_set_nodelay(fd);
@@ -416,7 +411,7 @@ static struct ldco_socket *tcp_adopt(struct ldco_context *dco, int fd,
 		       EPOLLIN | (connecting ? EPOLLOUT : 0)) < 0)
 		return NULL;
 	s->connecting = connecting;
-	if (remote_len <= sizeof(s->remote)) {
+	if (remote_len <= (socklen_t)sizeof(s->remote)) {
 		memcpy(&s->remote, remote, remote_len);
 		s->remote_len = remote_len;
 	}
@@ -431,8 +426,7 @@ static void tcp_accept_all(struct ldco_socket *l)
 	for (;;) {
 		struct sockaddr_storage ss;
 		socklen_t sl = sizeof(ss);
-		int fd = accept4(l->fd, (struct sockaddr *)&ss, &sl,
-				 SOCK_NONBLOCK | SOCK_CLOEXEC);
+		int fd = os_accept(l->fd, (struct sockaddr *)&ss, &sl);
 
 		if (fd < 0) {
 			if (errno == EINTR || errno == ECONNABORTED)
@@ -464,7 +458,9 @@ static void tcp_event(struct ldco_socket *s, uint32_t events)
 	if (s->connecting) {
 		if (events & (EPOLLOUT | EPOLLERR | EPOLLHUP))
 			tcp_connected(s);
-		return; /* anything readable is reported again next pass */
+		/* epoll reports a read again next pass, Winsock only once */
+		if (!OS_READ_ONCE || s->connecting || s->dead)
+			return;
 	}
 	if (events & EPOLLOUT)
 		tcp_flush(s);
@@ -575,13 +571,13 @@ int ldco_events_run(struct ldco_context *dco,
 /*
  * A @type socket bound to @port on all addresses: dual-stack IPv6, or IPv4
  * where IPv6 is unavailable.  Returns the fd and sets *family, or -errno.
- * UDP stays blocking, so a full send buffer holds udco's sendto() back.
+ * UDP stays blocking, so a full send buffer holds udco's sendto() back
+ * (not on Windows, where WSAEventSelect makes every socket non-blocking).
  */
 static int sock_bind(int type, uint16_t port, int *family)
 {
 	int one = 1;
-	int flags = SOCK_CLOEXEC | (type == SOCK_STREAM ? SOCK_NONBLOCK : 0);
-	int fd = socket(AF_INET6, type | flags, 0);
+	int fd = os_socket(AF_INET6, type, type == SOCK_STREAM);
 
 	if (fd >= 0) {
 		int off = 0;
@@ -590,16 +586,16 @@ static int sock_bind(int type, uint16_t port, int *family)
 			.sin6_port = htons(port),
 		};
 
-		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
-		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-		if (bind(fd, (struct sockaddr *)&any6, sizeof(any6)) == 0) {
+		os_setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+		os_setsockopt(fd, SOL_SOCKET, OS_SO_BIND, &one, sizeof(one));
+		if (os_bind(fd, (struct sockaddr *)&any6, sizeof(any6)) == 0) {
 			*family = AF_INET6;
 			return fd;
 		}
-		close(fd);
+		os_close(fd);
 	}
 
-	fd = socket(AF_INET, type | flags, 0);
+	fd = os_socket(AF_INET, type, type == SOCK_STREAM);
 	if (fd < 0)
 		return -errno;
 
@@ -608,11 +604,11 @@ static int sock_bind(int type, uint16_t port, int *family)
 		.sin_port = htons(port),
 	};
 
-	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	if (bind(fd, (struct sockaddr *)&any4, sizeof(any4)) < 0) {
+	os_setsockopt(fd, SOL_SOCKET, OS_SO_BIND, &one, sizeof(one));
+	if (os_bind(fd, (struct sockaddr *)&any4, sizeof(any4)) < 0) {
 		int err = -errno;
 
-		close(fd);
+		os_close(fd);
 		return err;
 	}
 	*family = AF_INET;
@@ -634,6 +630,7 @@ ldco_socket_t *ldco_udp_open(ldco_context_t *dco, uint16_t port, int bufsize)
 		return NULL;
 	}
 	sock_set_buffers(fd, bufsize);
+	sock_udp_setup(dco, fd);
 	if (sock_setup(dco, s, fd, LDCO_SOCK_UDP, family, EPOLLIN) < 0)
 		return NULL;
 	return s;
@@ -653,10 +650,10 @@ ldco_socket_t *ldco_tcp_listen(ldco_context_t *dco, uint16_t port)
 		errno = -fd;
 		return NULL;
 	}
-	if (listen(fd, 64) < 0) {
+	if (os_listen(fd, 64) < 0) {
 		int err = errno;
 
-		close(fd);
+		os_close(fd);
 		errno = err;
 		return NULL;
 	}
@@ -674,15 +671,14 @@ ldco_socket_t *ldco_tcp_connect(ldco_context_t *dco, const struct sockaddr *dst,
 		return NULL;
 	}
 
-	int fd = socket(dst->sa_family,
-			SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	int fd = os_socket(dst->sa_family, SOCK_STREAM, 1);
 
 	if (fd < 0)
 		return NULL;
 	if (dst->sa_family == AF_INET6) {
 		int off = 0; /* allow IPv4-mapped destinations */
 
-		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+		os_setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
 	}
 
 	/* adopted first, so socket_created runs before the connect */
@@ -690,7 +686,7 @@ ldco_socket_t *ldco_tcp_connect(ldco_context_t *dco, const struct sockaddr *dst,
 
 	if (!s)
 		return NULL;
-	if (connect(fd, dst, dstlen) == 0) {
+	if (os_connect(fd, dst, dstlen) == 0) {
 		s->connecting = false;
 		tcp_update_events(s);
 	} else if (errno != EINPROGRESS) {
@@ -757,7 +753,7 @@ int ldco_socket_local(const ldco_socket_t *s, struct sockaddr *addr,
 {
 	if (!s || !s->used || s->closing)
 		return -EBADF;
-	if (getsockname(s->fd, addr, addrlen) < 0)
+	if (os_getsockname(s->fd, addr, addrlen) < 0)
 		return -errno;
 	return 0;
 }
@@ -773,7 +769,7 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *s, const uint8_t *pkt,
 	case LDCO_SOCK_TCP:
 		return ldco_tcp_queue(s, pkt, len);
 	case LDCO_SOCK_UDP:
-		if (sendto(s->fd, pkt, len, 0, dst, dstlen) < 0)
+		if (os_sendto(s->fd, s->family, pkt, len, dst, dstlen) < 0)
 			return -errno;
 		return 0;
 	default:
@@ -787,11 +783,8 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *s, const uint8_t *pkt,
  */
 static int tcp_drain(struct ldco_socket *s, int ms)
 {
-	struct timespec ts;
-	long end;
+	int64_t end = os_now_ms() + ms;
 
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	end = ts.tv_sec * 1000L + ts.tv_nsec / 1000000 + ms;
 	for (;;) {
 		int ret = tcp_flush(s);
 
@@ -800,8 +793,7 @@ static int tcp_drain(struct ldco_socket *s, int ms)
 		if (s->txoff == s->txlen)
 			return 0;
 
-		clock_gettime(CLOCK_MONOTONIC, &ts);
-		long left = end - (ts.tv_sec * 1000L + ts.tv_nsec / 1000000);
+		int64_t left = end - os_now_ms();
 
 		if (left <= 0)
 			return -ETIMEDOUT;
