@@ -665,6 +665,29 @@ static void snat_rx(struct udco_peer *p, uint8_t *pkt, size_t len)
 }
 
 /* ------------------------------------------------------------------ */
+/* Tun device I/O                                                       */
+/* ------------------------------------------------------------------ */
+
+static bool tun_attached(const struct udco *u)
+{
+	return u->tun_fd >= 0;
+}
+
+/* Hand one packet to the OS: 0, or negative errno */
+static int tun_write(struct udco *u, const uint8_t *pkt, size_t len)
+{
+	return write(u->tun_fd, pkt, len) < 0 ? -errno : 0;
+}
+
+/* The next packet from the OS into @buf: its length, or 0 if none waits */
+static size_t tun_read(struct udco *u, uint8_t *buf, size_t cap)
+{
+	ssize_t n = read(u->tun_fd, buf, cap);
+
+	return n > 0 ? (size_t)n : 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Tun-side TX: route by inner destination, encrypt, send               */
 /* ------------------------------------------------------------------ */
 
@@ -817,13 +840,15 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 			return -EXDEV; /* mesh: unroutable source */
 	}
 
-	if (u->tun_fd < 0)
+	if (!tun_attached(u))
 		return -ENODEV; /* no tun attached (yet) */
 
 	snat_rx(p, plain, plen);
 
-	if (write(u->tun_fd, plain, plen) < 0)
-		return -errno;
+	int ret = tun_write(u, plain, plen);
+
+	if (ret < 0)
+		return ret;
 
 	p->stats.vpn_rx_packets++;
 	p->stats.vpn_rx_bytes += plen;
@@ -990,13 +1015,12 @@ int udco_process_events(struct ldco_context *dco)
 		for (int e = 0; e < n; e++) {
 			if (evs[e].data.fd == u->tun_fd) {
 				uint8_t pkt[UDCO_MAX_PKT];
-				ssize_t len;
+				size_t len;
 				int burst = 0;
 
 				while (burst++ < UDCO_TX_BURST &&
-				       (len = read(u->tun_fd, pkt,
-						   sizeof(pkt))) > 0)
-					udco_tun_tx(dco, pkt, (size_t)len);
+				       (len = tun_read(u, pkt, sizeof(pkt))) > 0)
+					udco_tun_tx(dco, pkt, len);
 			} else if (evs[e].data.fd == u->timer_fd) {
 				uint64_t ticks;
 
