@@ -216,6 +216,14 @@ int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix);
 int udco_init(struct ldco_context *dco);
 void udco_free(struct ldco_context *dco);
 int udco_get_fd(struct ldco_context *dco);
+#ifdef _WIN32
+/* Run the tun over @dev, an ovpn-dco-win device; takes @dev */
+int udco_attach_dev(struct ldco_context *dco, HANDLE dev);
+/* The tun's own handles to wait on, at most @max: how many */
+int udco_wait_handles(struct ldco_context *dco, HANDLE *h, int max);
+/* Hand what the pass queued for the tun to the OS */
+void udco_flush(struct ldco_context *dco);
+#endif
 int udco_process_events(struct ldco_context *dco);
 int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 		  uint32_t rx_id, struct ldco_socket *sock,

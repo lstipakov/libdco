@@ -298,6 +298,10 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
  * libdco does not learn which adapter @dev is: ldco_get_ifname() returns
  * "" and ldco_get_ifindex() 0.  The process that opened it knows.
  *
+ * The userspace backend (LIBDCO_BACKEND=userspace) puts @dev in packet
+ * mode: the adapter's packets come to libdco, which
+ * encrypts them and sends them over its own sockets.
+ *
  * @return  allocated handle on success; NULL on failure with errno set:
  *          EINVAL if @dev is not an overlapped ovpn-dco device handle,
  *          EALREADY if its mode is already set
@@ -342,6 +346,22 @@ typedef int ldco_wait_handle_t;
  * @return  the fd or HANDLE; -1 (Linux) or NULL (Windows) on error
  */
 ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco);
+
+/* Most handles ldco_get_wait_handles() returns */
+#define LDCO_MAX_WAIT_HANDLES 8
+
+/**
+ * ldco_get_wait_handles - return everything to wait on for library events
+ *
+ * ldco_get_wait_handle() first, then what the backend has besides: the
+ * userspace backend on Windows waits on its reads from the adapter.  Call
+ * ldco_process_events() when any of them fires.
+ *
+ * @return  how many were stored in @handles; -EINVAL, or -ENOBUFS if more
+ *          than @max are needed
+ */
+int ldco_get_wait_handles(ldco_context_t *dco, ldco_wait_handle_t *handles,
+			  int max);
 
 /**
  * ldco_get_fd - return the file descriptor to poll for library events

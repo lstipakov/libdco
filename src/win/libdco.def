@@ -14,6 +14,7 @@ EXPORTS
 	ldco_get_peer_stats
 	ldco_get_version
 	ldco_get_wait_handle
+	ldco_get_wait_handles
 	ldco_is_available
 	ldco_is_userspace
 	ldco_new

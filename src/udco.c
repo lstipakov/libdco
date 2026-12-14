@@ -41,7 +41,9 @@
 #include <string.h>
 #include <time.h>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include "win/udco_tun.h"
+#else
 #include <arpa/inet.h>
 #include <linux/if_tun.h>
 #include <sys/epoll.h>
@@ -167,6 +169,7 @@ struct udco {
 	/* The timer ticks by setting the context's event (dco->ev) */
 	PTP_TIMER timer;
 	int64_t next_tick; /* ms, os_now_ms() */
+	struct pkt_dev *pkt; /* the tun: ovpn-dco-win in packet mode */
 #else
 	int tun_fd;
 	int epoll_fd;
@@ -670,27 +673,20 @@ static void snat_rx(struct udco_peer *p, uint8_t *pkt, size_t len)
 /* ------------------------------------------------------------------ */
 
 #ifdef _WIN32
-/* No tun on Windows yet */
+/* Windows: the tun is an ovpn-dco-win device in packet mode */
 static bool tun_attached(const struct udco *u)
 {
-	(void)u;
-	return false;
+	return u->pkt && pkt_alive(u->pkt);
 }
 
 static int tun_write(struct udco *u, const uint8_t *pkt, size_t len)
 {
-	(void)u;
-	(void)pkt;
-	(void)len;
-	return -ENODEV;
+	return pkt_write(u->pkt, pkt, len);
 }
 
 static size_t tun_read(struct udco *u, uint8_t *buf, size_t cap)
 {
-	(void)u;
-	(void)buf;
-	(void)cap;
-	return 0;
+	return u->pkt ? pkt_read(u->pkt, buf, cap) : 0;
 }
 #else
 static bool tun_attached(const struct udco *u)
@@ -1065,6 +1061,28 @@ int udco_get_fd(struct ldco_context *dco)
 {
 	(void)dco;
 	return -1; /* the backend sets dco->ev instead */
+}
+
+int udco_attach_dev(struct ldco_context *dco, HANDLE dev)
+{
+	struct udco *u = dco->udco;
+
+	pkt_close(u->pkt);
+	u->pkt = pkt_open(dev);
+	return u->pkt ? 0 : -errno;
+}
+
+int udco_wait_handles(struct ldco_context *dco, HANDLE *h, int max)
+{
+	struct udco *u = dco->udco;
+
+	return u->pkt ? pkt_handles(u->pkt, h, max) : 0;
+}
+
+void udco_flush(struct ldco_context *dco)
+{
+	if (dco->udco->pkt)
+		pkt_flush(dco->udco->pkt);
 }
 
 int udco_process_events(struct ldco_context *dco)
@@ -1451,6 +1469,7 @@ void udco_free(struct ldco_context *dco)
 		WaitForThreadpoolTimerCallbacks(u->timer, TRUE);
 		CloseThreadpoolTimer(u->timer);
 	}
+	pkt_close(u->pkt);
 	free(u);
 	dco->udco = NULL;
 }

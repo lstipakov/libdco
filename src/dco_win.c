@@ -775,6 +775,15 @@ ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco)
 	return dco ? dco->ev : NULL;
 }
 
+int ldco_get_wait_handles(ldco_context_t *dco, ldco_wait_handle_t *handles,
+			  int max)
+{
+	if (!dco || !handles || max < 1)
+		return -EINVAL;
+	handles[0] = dco->ev;
+	return 1;
+}
+
 int ldco_get_fd(ldco_context_t *dco)
 {
 	(void)dco;

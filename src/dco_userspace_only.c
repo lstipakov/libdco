@@ -22,16 +22,12 @@
 
 #include "ldco_private.h"
 
-ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
-		       const struct ldco_callbacks *cbs, void *user_data)
+static ldco_context_t *ctx_new(const char *ifname, ldco_mode_t mode,
+			       const struct ldco_callbacks *cbs,
+			       void *user_data)
 {
 	struct ldco_context *dco;
 	int ret;
-
-	if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ) {
-		errno = EINVAL;
-		return NULL;
-	}
 
 	dco = calloc(1, sizeof(*dco));
 	if (!dco)
@@ -74,6 +70,43 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 #endif
 	return dco;
 }
+
+ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
+			 const struct ldco_callbacks *cbs, void *user_data)
+{
+	if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ) {
+		errno = EINVAL;
+		return NULL;
+	}
+	return ctx_new(ifname, mode, cbs, user_data);
+}
+
+#ifdef _WIN32
+ldco_context_t *ldco_new_handle(void *dev, ldco_mode_t mode,
+				const struct ldco_callbacks *cbs,
+				void *user_data)
+{
+	ldco_context_t *dco;
+	int ret;
+
+	if (!dev || dev == INVALID_HANDLE_VALUE) {
+		errno = EINVAL;
+		return NULL;
+	}
+	dco = ctx_new("", mode, cbs, user_data);
+	if (!dco) {
+		CloseHandle(dev);
+		return NULL;
+	}
+	ret = udco_attach_dev(dco, dev);
+	if (ret < 0) {
+		ldco_free(dco);
+		errno = -ret;
+		return NULL;
+	}
+	return dco;
+}
+#endif
 
 void ldco_free(ldco_context_t *dco)
 {
