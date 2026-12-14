@@ -730,7 +730,8 @@ int ldco_is_available(void);
  * ldco_is_userspace - report whether the userspace (udco) backend is active
  *
  * @return  1 if this context runs the in-process userspace data plane,
- *          0 for the kernel backend
+ *          0 for the kernel backend.  On Windows, where the process picks
+ *          one backend for every context, @dco may be NULL.
  */
 int ldco_is_userspace(ldco_context_t *dco);
 
