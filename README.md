@@ -26,7 +26,8 @@ consumer.
   a tun fd supplied by the embedder (e.g. Android's `VpnService`).
 - **Windows backend**: drives ovpn-dco-win in multi-peer mode, with several
   UDP sockets per adapter. It opens a free ovpn-dco adapter, or the one named
-  by friendly name or GUID.
+  by friendly name or GUID. udco runs on Windows too, over the driver's
+  packet mode.
 - Point-to-point and multi-peer modes, asymmetric peer-ids, UDP and TCP
   transports, IPv4 and IPv6.
 - Event-driven API that plugs into any `poll`/`epoll` loop, or a
@@ -50,8 +51,9 @@ compile `src/udco.c`, `src/udco_linux.c`, `src/socket.c`, `src/socket_linux.c`
 and `src/dco_userspace_only.c` with `-DLIBDCO_USERSPACE_ONLY`.
 
 On Windows the same meson build drives
-[ovpn-dco-win](https://github.com/OpenVPN/ovpn-dco-win) instead and needs no
-other dependency. It uses the driver's multisocket ioctls
+[ovpn-dco-win](https://github.com/OpenVPN/ovpn-dco-win) instead, and builds
+udco into the same DLL, which needs libcrypto (e.g. from vcpkg, found through
+`PKG_CONFIG` and `PKG_CONFIG_PATH`). The ovpn-dco-win backend uses the driver's multisocket ioctls
 (`OVPN_IOCTL_MP_START_VPN_V3`, `OVPN_IOCTL_MP_NEW_PEER_V3`), which are not in
 a released driver yet: their ABI can still change. `ldco_new()` requires
 driver 3.0 or later. `src/win/ovpn-dco.h` is a copy of the driver's uapi
@@ -64,8 +66,13 @@ The kernel backend is the default. Setting `LIBDCO_BACKEND=userspace` in the
 environment makes `ldco_new()` start udco instead; `ldco_is_userspace()`
 reports which one is active.
 
-On Windows the backend is always ovpn-dco-win. It runs the adapter in
-multi-peer mode, so a client is a multi-peer interface with one peer that
+On Windows the default is ovpn-dco-win, and `LIBDCO_BACKEND=userspace`
+picks udco, once per process. udco runs over a device handle passed to
+`ldco_new_handle()`, which it puts in the driver's packet mode: the adapter's packets come to libdco, which encrypts them and
+sends them over its own sockets. `ldco_new()` on udco gives a context without
+an adapter.
+
+The ovpn-dco-win backend runs the adapter in multi-peer mode, so a client is a multi-peer interface with one peer that
 reaches its networks through `ldco_route_add()` (a driver iroute). Peers live
 on owned UDP sockets only; TCP is not supported yet. A peer's rx peer-id and remote address belong to
 its socket, so two servers that push the same peer-id can both be pulled,
@@ -83,8 +90,10 @@ down, such as a privileged service; libdco cannot name that adapter.
 
 `ldco_get_wait_handle()` returns what to wait on: the fd that `ldco_get_fd()`
 returns on Linux, a manual-reset event HANDLE on Windows. Call
-`ldco_process_events()` when it fires. Only control packets reach the
-application, so this path carries little traffic on either platform.
+`ldco_process_events()` when it fires. With ovpn-dco-win only control packets
+reach the application, so this path carries little traffic. udco on Windows
+has a second handle, signalled by its reads from the adapter:
+`ldco_get_wait_handles()` returns every handle to wait on.
 
 ## Transport sockets
 
@@ -162,7 +171,8 @@ test on both backends.
 transport sockets (`tests/test_sockets.c`) on the userspace backend without a
 tun device, so they need no privileges.
 
-On Windows, `tests/test_win.c` runs against the installed ovpn-dco-win
+On Windows, `tests/test_udco_tun.c` runs udco's packet-mode I/O against a
+scripted device, and `tests/test_win.c` runs against the installed ovpn-dco-win
 driver: it opens adapters by name, busy and missing, loops a control packet
 between two owned sockets, adds and deletes peers, and checks the socket
 limits. It is skipped without the driver, and stops after the device checks
