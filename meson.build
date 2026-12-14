@@ -42,7 +42,8 @@ if is_windows
       dependencies        : deps)
     udco = static_library('dco-udco',
       sources             : ['src/udco.c', 'src/socket.c',
-                             'src/dco_userspace_only.c',
+                             'src/dco_userspace_only.c', 'src/udco_udp.c',
+                             'src/udco_udp_win.c',
                              'src/udco_win.c', 'src/socket_win.c',
                              'src/udco_tun_win.c'],
       include_directories : inc,
@@ -69,7 +70,8 @@ else
         crypto_deps = [dependency('libcrypto', required : true)]
     endif
 
-    sources = ['src/dco.c', 'src/udco.c', 'src/socket.c', 'src/udco_linux.c',
+    sources = ['src/dco.c', 'src/udco.c', 'src/socket.c', 'src/udco_udp.c',
+               'src/udco_udp_linux.c', 'src/udco_linux.c',
                'src/socket_linux.c']
     deps     = [libnl, libnl_genl] + crypto_deps
     # export the API only, not socket.c's or udco's internals
@@ -115,6 +117,14 @@ if is_windows
       c_args              : c_args,
       build_by_default    : false)
     test('udco-tun', test_udco_tun)
+    test_udco_udp = executable('test-udco-udp',
+      sources             : ['tests/test_udco_udp.c', 'src/udco_udp.c',
+                             'src/udco_udp_win.c'],
+      include_directories : inc,
+      c_args              : c_args + ['-D_CRT_SECURE_NO_WARNINGS'],
+      dependencies        : deps,
+      build_by_default    : false)
+    test('udco-udp', test_udco_udp)
 else
     test_sockets = executable('test-sockets',
       sources             : ['tests/test_sockets.c'],
@@ -122,6 +132,12 @@ else
       link_with           : libdco,
       build_by_default    : false)
     test('sockets', test_sockets, timeout : 60)
+    test_udco_udp = executable('test-udco-udp',
+      sources             : ['tests/test_udco_udp.c', 'src/udco_udp.c',
+                             'src/udco_udp_linux.c'],
+      include_directories : inc,
+      build_by_default    : false)
+    test('udco-udp', test_udco_udp)
 endif
 
 # Optional: a minimal example / smoke-test binary (not installed)

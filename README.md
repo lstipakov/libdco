@@ -47,8 +47,10 @@ meson install -C build      # libdco.so, libdco.h, libdco.pc
 To use wolfSSL instead of OpenSSL: `meson setup build -Dcrypto=wolfssl`.
 
 Platforms without libnl or the kernel module (Android) can build udco alone:
-compile `src/udco.c`, `src/udco_linux.c`, `src/socket.c`, `src/socket_linux.c`
-and `src/dco_userspace_only.c` with `-DLIBDCO_USERSPACE_ONLY`.
+compile `src/udco.c`, `src/udco_udp.c`, `src/udco_udp_linux.c`,
+`src/udco_linux.c`, `src/socket.c`, `src/socket_linux.c` and
+`src/dco_userspace_only.c` with
+`-DLIBDCO_USERSPACE_ONLY`.
 
 On Windows the same meson build drives
 [ovpn-dco-win](https://github.com/OpenVPN/ovpn-dco-win) instead, and builds

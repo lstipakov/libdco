@@ -45,6 +45,7 @@
 #include <openssl/evp.h>
 
 #include "udco_os.h"
+#include "udco_udp.h"
 
 #define UDCO_MAX_PEERS 32
 
@@ -144,6 +145,7 @@ struct udco_route {
 
 struct udco {
 	struct udco_os *os; /* the tun and the tick */
+	struct udp_batch *txb; /* data packets the pass has not sent yet */
 	struct udco_peer peers[UDCO_MAX_PEERS];
 	struct udco_route routes[UDCO_MAX_ROUTES];
 };
@@ -526,12 +528,14 @@ static int udco_peer_tx(struct udco_peer *p, const uint8_t *payload,
 		if (ldco_tcp_queue(p->sock, out, outlen) < 0)
 			return -ENOBUFS;
 	} else {
-		ssize_t n = os_sendto(p->sockfd, p->sock->family, out, outlen,
-				      (const struct sockaddr *)&p->remote,
-				      p->remote_len);
+		struct ldco_context *dco = p->sock->dco;
 
-		if (n < 0)
-			return -errno;
+		/* sent with others at the end of the pass, see udco_udp.c */
+		udp_batch_add(dco->udco->txb, p->sockfd, p->sock->family,
+			      (const struct sockaddr *)&p->remote,
+			      p->remote_len, out, outlen);
+		if (!dco->in_events)
+			udp_batch_flush(dco->udco->txb);
 	}
 
 	p->last_tx = now_sec();
@@ -1152,6 +1156,11 @@ int udco_init(struct ldco_context *dco)
 	if (!u)
 		return -ENOMEM;
 	dco->udco = u;
+	u->txb = calloc(1, sizeof(*u->txb));
+	if (!u->txb) {
+		udco_free(dco);
+		return -ENOMEM;
+	}
 	ret = udco_os_init(dco, &u->os);
 	if (ret < 0) {
 		udco_free(dco);
@@ -1173,11 +1182,13 @@ void udco_free(struct ldco_context *dco)
 		}
 	}
 	udco_os_free(dco, u->os);
+	free(u->txb);
 	free(u);
 	dco->udco = NULL;
 }
 
 void udco_flush(struct ldco_context *dco)
 {
+	udp_batch_flush(dco->udco->txb);
 	udco_os_flush(dco->udco->os);
 }
